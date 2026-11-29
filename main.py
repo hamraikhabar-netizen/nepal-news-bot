@@ -33,7 +33,7 @@ MAX_AGE_H = 6
 MAX_STORIES = 10
 VOICE_NAME = os.environ.get("TTS_VOICE", "ne-NP-SagarNeural")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 YT_PRIVACY = os.environ.get("UPLOAD_PRIVACY", "private")
 FB_PAGE_NAME = os.environ.get("FB_PAGE_NAME", "Hamro Chitwan Ramro Chitwan")
 MUSIC_GAIN = float(os.environ.get("MUSIC_VOLUME", "0.045"))  # narration भन्दा निकै कम
@@ -84,7 +84,7 @@ def is_rejected(title, summary=""):
     s = (title + " " + summary).lower()
     return any(x.lower() in s for x in BAD_TERMS + SENSITIVE_TERMS)
 
-def fetch_news():
+def fetch_news(max_age_hours=MAX_AGE_H):
     posted = set()
     try:
         posted = set(json.load(open("posted.json", encoding="utf-8")))
@@ -100,7 +100,7 @@ def fetch_news():
                 summary = clean(e.get("summary", ""))[:500]
                 age = age_hours(e)
                 link = e.get("link", "")
-                if not title or not link or age is None or age < -1 or age > MAX_AGE_H:
+                if not title or not link or age is None or age < -1 or age > max_age_hours:
                     continue
                 if link in posted or title.lower() in seen or is_rejected(title, summary):
                     continue
@@ -135,6 +135,8 @@ def gemini_json(prompt):
                 raise RuntimeError("Gemini quota 429: आजको quota सकियो।")
             if r.status_code == 503 and attempt < 3:
                 time.sleep(12 * (attempt + 1)); continue
+            if r.status_code == 404:
+                raise RuntimeError(f"Gemini model {GEMINI_MODEL} उपलब्ध छैन (404)। GitHub Variables मा GEMINI_MODEL सेट नगर्नुभएको भए code को default gemini-3.8-flash हो।")
             r.raise_for_status()
             raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
             return json.loads(raw)
@@ -347,9 +349,13 @@ def upload_youtube(video, thumb, meta):
     except Exception as ex: print("Thumbnail upload failed:",ex)
 
 def main():
-    news=fetch_news()
-    print("ताजा/फिल्टरपछि समाचार:",len(news))
-    if len(news)<3: raise SystemExit("६ घण्टाभित्रका उपयुक्त समाचार ३ भन्दा कम भेटिए।")
+    news=fetch_news(MAX_AGE_H)
+    print(f"{MAX_AGE_H} घण्टाभित्रका ताजा/फिल्टरपछि समाचार:",len(news))
+    if len(news) < 5:
+        print("समाचार ५ भन्दा कम भएकाले १२ घण्टासम्मका समाचार खोजिँदैछ।")
+        news = fetch_news(12)
+        print("१२ घण्टाभित्रका समाचार:", len(news))
+    if len(news)<3: raise SystemExit("१२ घण्टाभित्रका उपयुक्त समाचार ३ भन्दा कम भेटिए।")
     data,items=classify_and_write(news[:60])
     if len(items)<3: raise SystemExit("Gemini ले छानेका उपयुक्त समाचार ३ भन्दा कम छन्।")
     clips=[]; used_links=[]; credits=[]
