@@ -122,30 +122,68 @@ def fetch_news(max_age_hours=MAX_AGE_H):
     found.sort(key=lambda x: x["age"])
     return found
 
+
 def gemini_json(prompt):
     if not GEMINI_KEY:
         raise RuntimeError("GEMINI_API_KEY secret छैन।")
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    body = {"contents":[{"parts":[{"text":prompt}]}],
-            "generationConfig":{"responseMimeType":"application/json","temperature":0.25,"maxOutputTokens":12000}}
-    for attempt in range(4):
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.25,
+            "maxOutputTokens": 12000
+        }
+    }
+
+    for attempt in range(1, 6):
         try:
-            r = requests.post(url, headers={"x-goog-api-key":GEMINI_KEY}, json=body, timeout=180)
+            r = requests.post(
+                url,
+                headers={"x-goog-api-key": GEMINI_KEY},
+                json=body,
+                timeout=180
+            )
+
             if r.status_code == 429:
-                raise RuntimeError("Gemini quota 429: आजको quota सकियो।")
-            if r.status_code == 503 and attempt < 3:
-                time.sleep(12 * (attempt + 1)); continue
+                raise RuntimeError(
+                    "Gemini quota 429: API quota पुगेको छ। पछि पुनः प्रयास गर्नुहोस्।"
+                )
+
             if r.status_code == 404:
-                raise RuntimeError(f"Gemini model {GEMINI_MODEL} उपलब्ध छैन (404)। GitHub Variables मा GEMINI_MODEL सेट नगर्नुभएको भए code को default gemini-3.8-flash हो।")
+                raise RuntimeError(
+                    f"Gemini model {GEMINI_MODEL} उपलब्ध छैन।"
+                )
+
+            if r.status_code in (500, 502, 503, 504):
+                if attempt < 5:
+                    wait = 15 * attempt
+                    print(
+                        f"Gemini {r.status_code}: प्रयास "
+                        f"{attempt}/5 असफल। {wait} सेकेन्डपछि पुनः प्रयास..."
+                    )
+                    time.sleep(wait)
+                    continue
+
+                raise RuntimeError(
+                    f"Gemini {r.status_code}: ५ पटक प्रयास गर्दा पनि उपलब्ध भएन।"
+                )
+
             r.raise_for_status()
-            raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            result = r.json()
+            raw = result["candidates"][0]["content"]["parts"][0]["text"]
             return json.loads(raw)
-        except RuntimeError:
-            raise
-        except Exception:
-            if attempt == 3: raise
-            time.sleep(8 * (attempt + 1))
+
+        except requests.exceptions.RequestException as e:
+            if attempt == 5:
+                raise RuntimeError(f"Gemini connection असफल: {e}")
+            wait = 15 * attempt
+            print(f"Connection समस्या। {wait} सेकेन्डपछि पुनः प्रयास...")
+            time.sleep(wait)
+
     raise RuntimeError("Gemini response आएन।")
+
 
 def classify_and_write(news):
     listing = "\n".join(f"{i+1}. [{n['age']:.1f} घण्टा अघि] शीर्षक: {n['title']} | सारांश: {n['summary']}"
