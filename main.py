@@ -907,89 +907,127 @@ def make_wav_from_pcm(pcm_bytes, mime_type, output_path):
         wav_file.writeframes(pcm_bytes)
 
 
+# एउटै Actions run मा Gemini TTS असफल भएपछि बाँकी आवाज Edge TTS बाट बनाउने।
+GEMINI_TTS_UNAVAILABLE = False
+
+
 def make_voice(text, output_path):
-    if not GEMINI_KEY:
-        raise RuntimeError("GEMINI_API_KEY छैन।")
+    """पहिले Gemini Charon; असफल भए Edge TTS नेपाली पुरुष आवाज fallback."""
+    global GEMINI_TTS_UNAVAILABLE
 
-    prompt = (
-        TTS_INSTRUCTION
-        + "\n\n"
-        + "समाचारको पाठ:\n"
-        + text
-    )
+    text = clean(text)
+    if not text:
+        raise RuntimeError("वाचनका लागि समाचार पाठ खाली छ।")
 
-    payload = {
-        "contents": [{
-            "parts": [{
-                "text": prompt
-            }]
-        }],
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": {
-                        "voiceName": TTS_VOICE
+    # 1. Gemini Charon प्राथमिक आवाज
+    if GEMINI_KEY and not GEMINI_TTS_UNAVAILABLE:
+        prompt = (
+            TTS_INSTRUCTION
+            + "\n\n"
+            + "समाचारको पाठ:\n"
+            + text
+        )
+
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {
+                            "voiceName": TTS_VOICE
+                        }
                     }
                 }
             }
         }
-    }
 
-    data = gemini_request(
-        GEMINI_TTS_MODEL,
-        payload,
-        retries=5
-    )
+        try:
+            log("Gemini Charon आवाज तयार गर्दै...")
+            data = gemini_request(
+                GEMINI_TTS_MODEL,
+                payload,
+                retries=5
+            )
+
+            parts = data["candidates"][0]["content"]["parts"]
+            audio_part = next(
+                (part["inlineData"] for part in parts if "inlineData" in part),
+                None
+            )
+            if not audio_part:
+                raise RuntimeError("Gemini TTS बाट Audio आएन।")
+
+            audio_bytes = base64.b64decode(audio_part["data"])
+            mime_type = audio_part.get(
+                "mimeType",
+                "audio/L16;codec=pcm;rate=24000"
+            )
+            raw_wav = output_path.replace(".wav", "_raw.wav")
+            make_wav_from_pcm(audio_bytes, mime_type, raw_wav)
+
+            run([
+                FFMPEG, "-y", "-i", raw_wav,
+                "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+                "-ar", "44100", "-ac", "2", output_path
+            ])
+
+            if os.path.exists(raw_wav):
+                os.remove(raw_wav)
+
+            log("Gemini Charon आवाज सफल भयो।")
+            return output_path
+
+        except Exception as e:
+            # 429 मा retry हुँदैन। यस run का बाँकी TTS का लागि पनि Gemini रोक्ने।
+            GEMINI_TTS_UNAVAILABLE = True
+            log(f"Gemini TTS उपलब्ध भएन: {e}")
+            log("अब यस run का बाँकी आवाज Edge TTS बाट बनाइनेछ।")
+
+    elif not GEMINI_KEY:
+        log("GEMINI_API_KEY छैन; Edge TTS fallback प्रयोग हुँदैछ।")
+    else:
+        log("Gemini TTS पहिले नै असफल भएकोले Edge TTS प्रयोग हुँदैछ।")
+
+    # 2. Fallback: Edge TTS नेपाली पुरुष आवाज
+    mp3_path = output_path[:-4] + "_edge.mp3" if output_path.lower().endswith(".wav") else output_path + "_edge.mp3"
 
     try:
-        parts = data["candidates"][0]["content"]["parts"]
+        import asyncio
+        import edge_tts
 
-        audio_part = None
+        async def create_edge_audio():
+            communicate = edge_tts.Communicate(
+                text=text,
+                voice="ne-NP-SagarNeural",
+                rate="+0%",
+                volume="+0%"
+            )
+            await communicate.save(mp3_path)
 
-        for part in parts:
-            if "inlineData" in part:
-                audio_part = part["inlineData"]
-                break
+        asyncio.run(create_edge_audio())
 
-        if not audio_part:
-            raise RuntimeError("Gemini TTS बाट Audio आएन।")
-
-        audio_bytes = base64.b64decode(
-            audio_part["data"]
-        )
-
-        mime_type = audio_part.get(
-            "mimeType",
-            "audio/L16;codec=pcm;rate=24000"
-        )
-
-        raw_wav = output_path.replace(".wav", "_raw.wav")
-
-        make_wav_from_pcm(
-            audio_bytes,
-            mime_type,
-            raw_wav
-        )
-
-        # Normalize to 44.1kHz stereo WAV.
         run([
-            FFMPEG,
-            "-y",
-            "-i", raw_wav,
+            FFMPEG, "-y", "-i", mp3_path,
             "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-ar", "44100",
-            "-ac", "2",
-            output_path
+            "-ar", "44100", "-ac", "2", output_path
         ])
 
-        if os.path.exists(raw_wav):
-            os.remove(raw_wav)
+        if os.path.exists(mp3_path):
+            os.remove(mp3_path)
 
+        log("Edge TTS नेपाली आवाज सफल भयो।")
         return output_path
 
     except Exception as e:
-        raise RuntimeError(f"Gemini TTS प्रक्रिया असफल: {e}")
+        if os.path.exists(mp3_path):
+            try:
+                os.remove(mp3_path)
+            except OSError:
+                pass
+        raise RuntimeError(
+            "Gemini र Edge TTS दुवैबाट आवाज बनाउन सकिएन: " + str(e)
+        )
 
 
 # ============================================================
