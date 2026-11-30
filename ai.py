@@ -120,4 +120,7 @@ def tts(text, path):
             except Exception as ex:
                 last = ex
                 print(f"TTS {model} try {a + 1}:", str(ex)[:200])
-                if "400" in str(ex) or "404" in
+                if "400" in str(ex) or "404" in str(ex):
+                    break  # model rejects request -> next model
+                time.sleep(8 * (a + 1))
+    raise RuntimeError(f"TTS failed: {last}")
