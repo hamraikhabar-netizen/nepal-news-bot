@@ -70,7 +70,7 @@ MODE = sys.argv[1] if len(sys.argv) > 1 else "morning"
 
 WIDTH = 1920
 HEIGHT = 1080
-FPS = 25
+FPS = 30
 
 MAX_AGE_HOURS = int(os.environ.get("MAX_AGE_HOURS", "6"))
 MAX_STORIES = int(os.environ.get("MAX_STORIES", "10"))
