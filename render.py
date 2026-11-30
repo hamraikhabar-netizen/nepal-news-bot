@@ -1,4 +1,4 @@
-import os, glob, wave, subprocess
+import os, re, glob, wave, subprocess
 from functools import lru_cache
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
@@ -31,13 +31,55 @@ def nd(x):
     return str(x).translate(str.maketrans("0123456789", "०१२३४५६७८९"))
 
 
-def fit_line(d, text, max_w, size, min_size=30):
-    while size > min_size and d.textlength(text, font=font(size)) > max_w:
+_LATIN = re.compile(r"[A-Za-z0-9@#&%+/:._\-]+")
+
+
+@lru_cache(None)
+def lfont(size):
+    c = ["/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"] \
+        + glob.glob("/usr/share/fonts/**/NotoSans-Bold.ttf", recursive=True)
+    for p in c:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return font(size)
+
+
+def runs(text):
+    out, pos = [], 0
+    for m in _LATIN.finditer(text):
+        if m.start() > pos:
+            out.append((text[pos:m.start()], False))
+        out.append((m.group(), True))
+        pos = m.end()
+    if pos < len(text):
+        out.append((text[pos:], False))
+    return out
+
+
+def tw(d, text, size):
+    return sum(d.textlength(t, font=lfont(size) if lat else font(size)) for t, lat in runs(text))
+
+
+def draw_text(d, xy, text, size, fill, anchor="l", stroke=0, stroke_fill=None):
+    """Draws Nepali + Latin text (Latin runs use a Latin font so they never show as boxes)."""
+    x, y = xy
+    w = tw(d, text, size)
+    if anchor == "m":
+        x -= w / 2
+    elif anchor == "r":
+        x -= w
+    for t, lat in runs(text):
+        f = lfont(size) if lat else font(size)
+        d.text((x, y), t, font=f, fill=fill, anchor="lm", stroke_width=stroke, stroke_fill=stroke_fill)
+        x += d.textlength(t, font=f)
+
+
+def fit_size(d, text, max_w, size, min_size=30):
+    while size > min_size and tw(d, text, size) > max_w:
         size -= 2
-    f = font(size)
-    while d.textlength(text, font=f) > max_w and len(text) > 5:
+    while tw(d, text, size) > max_w and len(text) > 5:
         text = text[:-2].rstrip() + "…"
-    return text, f
+    return text, size
 
 
 def cover(im, w, h):
@@ -62,12 +104,13 @@ def gradient(w, h, start=.45, strength=210, left=False):
     return Image.fromarray(arr, "RGBA")
 
 
-def paste_logo(canvas, height, pos):
+def paste_logo(canvas, height, pos, center=False):
     if not os.path.exists(LOGO):
         return
     lg = Image.open(LOGO).convert("RGBA")
     lg = lg.resize((int(lg.width * height / lg.height), height), Image.LANCZOS)
-    canvas.alpha_composite(lg, (pos[0] if pos[0] >= 0 else canvas.width + pos[0] - lg.width, pos[1]))
+    x = (canvas.width - lg.width) // 2 if center else (pos[0] if pos[0] >= 0 else canvas.width + pos[0] - lg.width)
+    canvas.alpha_composite(lg, (x, pos[1]))
 
 
 def vgrad_bg():
@@ -78,11 +121,14 @@ def vgrad_bg():
 
 
 def center(d, text, y, size, fill, maxw=W - 160):
-    t, f = fit_line(d, text, maxw, size)
-    d.text((W / 2, y), t, font=f, fill=fill, anchor="mm")
+    t, sz = fit_size(d, text, maxw, size)
+    draw_text(d, (W / 2, y), t, sz, fill, "m")
 
 
 # ---------- images ----------
+BAR = (294, 949, 1629, 1037)  # x0, y0, x1, y1  (same place as the reference video)
+
+
 def make_slide(photo, s, idx, total, edition, date_str, out_bg, out_ov):
     im = crop_watermark(Image.open(photo).convert("RGB"))
     if im.width / im.height >= 1.5:
@@ -93,24 +139,27 @@ def make_slide(photo, s, idx, total, edition, date_str, out_bg, out_ov):
         fit = im.resize((int(im.width * sc), H), Image.LANCZOS)
         blur.paste(fit, ((W - fit.width) // 2, 0))
         bg = blur
-    bg = bg.convert("RGBA")
-    bg.alpha_composite(gradient(W, H))
-    bg.convert("RGB").save(out_bg, quality=95)
+    bg.save(out_bg, quality=95)
 
+    x0, y0, x1, y1 = BAR
+    bw, bh = x1 - x0, y1 - y0
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    g = np.broadcast_to(np.linspace(0, 1, bw)[None, :], (bh, bw))
+    arr = np.zeros((bh, bw, 4), np.uint8)
+    arr[..., 0] = 150 + 90 * g
+    arr[..., 1] = 4 + 14 * g
+    arr[..., 2] = 10 + 16 * g
+    arr[..., 3] = 255
+    ov.alpha_composite(Image.fromarray(arr, "RGBA"), (x0, y0))
     d = ImageDraw.Draw(ov)
-    d.rectangle((0, 830, W, 990), fill=NAVY + (238,))
-    d.rectangle((0, 830, 28, 990), fill=RED)
-    d.rectangle((60, 770, 340, 830), fill=RED)
-    d.text((200, 800), "ताजा खबर", font=font(36), fill=WHITE, anchor="mm")
-    d.rectangle((W - 60 - 190, 770, W - 60, 830), fill=GOLD)
-    d.text((W - 60 - 95, 800), f"{nd(idx)} / {nd(total)}", font=font(36), fill=NAVY, anchor="mm")
-    t, f = fit_line(d, s["headline"], W - 150, 64)
-    d.text((75, 912), t, font=f, fill=WHITE, anchor="lm")
-    d.rectangle((0, 990, W, H), fill=(120, 8, 22, 250))
-    d.text((70, 1035), f"स्रोत: {s['source']}  •  फोटो: {s['source']}", font=font(32), fill=WHITE, anchor="lm")
-    d.text((W - 70, 1035), f"{edition} समाचार  •  {date_str}", font=font(32), fill=GOLD, anchor="rm")
-    paste_logo(ov, 120, (-40, 30))
+    d.polygon([(x0, y0), (x0 + 231, y0), (x0 + 176, y1), (x0, y1)], fill=(242, 242, 242, 255))
+    for i, col in enumerate([(222, 22, 32), (243, 128, 20), (250, 200, 20)]):
+        cx = x0 + 36 + i * 44
+        d.polygon([(cx, y0 + 22), (cx + 20, y0 + 22), (cx + 44, y0 + bh // 2), (cx + 20, y1 - 22),
+                   (cx, y1 - 22), (cx + 24, y0 + bh // 2)], fill=col + (255,))
+    t, sz = fit_size(d, s["headline"], (x1 - 30) - (x0 + 250), 50, 34)
+    draw_text(d, ((x0 + 250 + x1 - 20) / 2, (y0 + y1) / 2 + 2), t, sz, WHITE, "m")
+    paste_logo(ov, 100, (-40, 30))
     ov.save(out_ov)
 
 
@@ -120,7 +169,7 @@ def make_transparent(path):
 
 def make_intro(out, edition, date_str, total):
     bg = vgrad_bg()
-    paste_logo(bg, 300, ((W - 300) // 2, 90))  # approx centred for square logos
+    paste_logo(bg, 300, (0, 90), center=True)
     d = ImageDraw.Draw(bg)
     d.rectangle((0, 520, W, 650), fill=RED)
     center(d, f"आजका मुख्य {nd(total)} समाचार", 585, 110, WHITE)
@@ -131,13 +180,13 @@ def make_intro(out, edition, date_str, total):
 
 def make_outro(out, date_str):
     bg = vgrad_bg()
-    paste_logo(bg, 170, ((W - 170) // 2, 60))
+    paste_logo(bg, 170, (0, 60), center=True)
     d = ImageDraw.Draw(bg)
     center(d, "धन्यवाद!", 380, 150, GOLD)
     d.rectangle((0, 470, W, 570), fill=RED)
     center(d, "थप समाचारका लागि च्यानल सब्स्क्राइब गर्नुहोस्", 520, 62, WHITE)
-    center(d, "समाचार स्रोत: अनलाइनखबर (onlinekhabar.com) • सेतोपाटी (setopati.com)", 700, 44, (210, 215, 230))
-    center(d, "तस्बिर: सम्बन्धित समाचार स्रोतहरू", 770, 44, (210, 215, 230))
+    center(d, "समाचार स्रोत: अनलाइनखबर • सेतोपाटी", 700, 46, (210, 215, 230))
+    center(d, "तस्बिर: सम्बन्धित समाचार स्रोतहरू", 770, 46, (210, 215, 230))
     center(d, "समाचार छनोट, आवाज र भिडियो स्वचालित प्रविधिबाट तयार गरिएको", 840, 40, (170, 180, 200))
     bg.convert("RGB").save(out, quality=95)
 
@@ -150,13 +199,12 @@ def make_thumb(photo, headline, edition, date_str, total, out):
     im.alpha_composite(gradient(TW, TH, start=.55, strength=170))
     d = ImageDraw.Draw(im)
     d.rectangle((40, 40, 700, 125), fill=RED)
-    d.text((370, 83), f"आजका {nd(total)} मुख्य समाचार", font=font(56), fill=WHITE, anchor="mm")
+    draw_text(d, (370, 83), f"आजका {nd(total)} मुख्य समाचार", 56, WHITE, "m")
     # wrap headline (max 3 lines)
     words, lines, cur = headline.split(), [], ""
-    f = font(96)
     for w_ in words:
         t = (cur + " " + w_).strip()
-        if d.textlength(t, font=f) > 780 and cur:
+        if tw(d, t, 96) > 780 and cur:
             lines.append(cur); cur = w_
         else:
             cur = t
@@ -164,10 +212,10 @@ def make_thumb(photo, headline, edition, date_str, total, out):
     lines = lines[:3]
     y = 330
     for ln in lines:
-        d.text((50, y), ln, font=f, fill=WHITE, anchor="lm", stroke_width=5, stroke_fill=(0, 0, 0))
+        draw_text(d, (50, y), ln, 96, WHITE, "l", stroke=5, stroke_fill=(0, 0, 0))
         y += 120
     d.rectangle((50, 655, 470, 663), fill=GOLD)
-    d.text((50, 690), f"{edition} समाचार • {date_str}", font=font(38), fill=GOLD, anchor="lm")
+    draw_text(d, (50, 690), f"{edition} समाचार • {date_str}", 38, GOLD, "l")
     paste_logo(im, 120, (-40, 40))
     im.convert("RGB").save(out, quality=90)
 
@@ -236,7 +284,7 @@ def build_audio(narr, narr_starts, clip_starts, total, out_wav):
         w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr); w.writeframes(pcm.tobytes())
 
 
-def build_video(clips, clip_starts, total, audio, out):
+def build_video(clips, clip_starts, total, audio, out, fade_at=()):
     n = len(clips)
     inputs = []
     for c in clips:
@@ -245,10 +293,10 @@ def build_video(clips, clip_starts, total, audio, out):
     trans = ["slideleft", "wipeleft"]
     parts, cur = [], "[0:v]"
     for k in range(1, n):
-        tr = "fadeblack" if k in (1, n - 1) else trans[k % 2]
+        tr = "fadeblack" if k in fade_at else trans[k % 2]
         parts.append(f"{cur}[{k}:v]xfade=transition={tr}:duration={T}:offset={clip_starts[k]:.3f}[v{k}]")
         cur = f"[v{k}]"
     parts.append(f"{cur}fade=t=out:st={total - 1.2:.2f}:d=1.2,format=yuv420p[vout]")
     run(["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(parts), "-map", "[vout]", "-map", f"{n}:a",
          "-t", f"{total:.3f}", "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-c:a", "aac",
-         "-b:a", "192k", "-movflags", "+faststart", out])
+         "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-b:a", "192k", "-movflags", "+faststart", out])
