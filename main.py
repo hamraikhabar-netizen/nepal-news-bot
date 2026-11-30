@@ -1176,32 +1176,55 @@ def transition_clip(index, output_path):
 # ============================================================
 
 def normalize_extra(input_path, output_path):
+    """Intro/outro नभए वा बिग्रिएको भए मुख्य समाचार भिडियो नरोकी छोड्ने।"""
     if not os.path.exists(input_path):
+        log(f"Intro/Outro फाइल भेटिएन, छोडिँदैछ: {input_path}")
         return None
 
-    run([
-        FFMPEG, "-y",
-        "-i", input_path,
-        "-vf",
-        (
-            f"scale={WIDTH}:{HEIGHT}:"
-            "force_original_aspect_ratio=increase,"
-            f"crop={WIDTH}:{HEIGHT},"
-            f"fps={FPS},setsar=1,format=yuv420p"
-        ),
-        "-af", "aresample=44100",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "22",
-        "-c:a", "aac",
-        "-b:a", "160k",
-        "-ar", "44100",
-        "-ac", "2",
-        "-shortest",
-        output_path
-    ])
+    # पुरानो/अधुरो output बाँकी भए हटाउने
+    try:
+        if os.path.exists(output_path):
+            os.remove(output_path)
+    except OSError:
+        pass
 
-    return output_path
+    try:
+        run([
+            FFMPEG, "-y",
+            "-i", input_path,
+            "-vf",
+            (
+                f"scale={WIDTH}:{HEIGHT}:"
+                "force_original_aspect_ratio=increase,"
+                f"crop={WIDTH}:{HEIGHT},"
+                f"fps={FPS},setsar=1,format=yuv420p"
+            ),
+            "-af", "aresample=44100",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "22",
+            "-c:a", "aac",
+            "-b:a", "160k",
+            "-ar", "44100",
+            "-ac", "2",
+            "-shortest",
+            output_path
+        ])
+
+        if not os.path.exists(output_path) or os.path.getsize(output_path) < 1024:
+            raise RuntimeError("FFmpeg ले मान्य output बनाएन।")
+
+        log(f"Intro/Outro सफलतापूर्वक तयार भयो: {input_path}")
+        return output_path
+
+    except Exception as e:
+        log(f"Intro/Outro फाइल प्रयोग गर्न मिलेन, मुख्य भिडियो जारी राखिँदैछ: {input_path} ({e})")
+        try:
+            if os.path.exists(output_path):
+                os.remove(output_path)
+        except OSError:
+            pass
+        return None
 
 
 # ============================================================
