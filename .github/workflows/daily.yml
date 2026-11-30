@@ -1,36 +1,49 @@
+
 name: Hamrai Khabar daily
 
 on:
   schedule:
-    - cron: "15 1 * * *"    # बिहान ७:०० (नेपाल) -> morning
-    - cron: "15 13 * * *"   # बेलुका ७:०० (नेपाल) -> afternoon
+    - cron: "15 1 * * *"    # बिहान ७:०० नेपाल समय
+    - cron: "15 13 * * *"  # बेलुका ७:०० नेपाल समय
+
   workflow_dispatch:
     inputs:
       mode:
         description: "morning वा afternoon"
         default: "morning"
         type: choice
-        options: [morning, afternoon]
+        options:
+          - morning
+          - afternoon
 
 concurrency:
   group: hamrai-khabar
   cancel-in-progress: false
 
 permissions:
-  contents: write   # posted.json commit गर्न (समाचार दोहोरिन नदिन)
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
 
     env:
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event.schedule == '15 13 * * *' && 'afternoon' || 'morning') }}
 
-    steps:
-      - uses: actions/checkout@v4
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+      GEMINI_TTS_MODEL: ${{ vars.GEMINI_TTS_MODEL }}
+      UPLOAD_PRIVACY: ${{ vars.UPLOAD_PRIVACY }}
+      MUSIC_VOLUME: ${{ vars.MUSIC_VOLUME }}
+      MAX_STORIES: ${{ vars.MAX_STORIES }}
+      MAX_AGE_HOURS: ${{ vars.MAX_AGE_HOURS }}
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
@@ -38,23 +51,28 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-noto-core libraqm0 libfribidi0
+          sudo apt-get install -y ffmpeg fonts-noto-core fonts-noto-extra libraqm0 libfribidi0
 
       - name: Install Python packages
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-      - name: Make video
+      - name: Make news video
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TTS_ENGINE: ${{ vars.TTS_ENGINE || 'auto' }}
-          FB_PAGE_NAME: ${{ vars.FB_PAGE_NAME || 'I Love Chitwan' }}
-        run: python main.py "$MODE"
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          python main.py "$MODE"
 
       - name: Publish to Facebook
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
-        run: python publish_reel.py
+        run: |
+          python publish_reel.py
 
       - name: Remember posted news
         if: success()
@@ -66,14 +84,14 @@ jobs:
           git pull --rebase
           git push
 
-      - name: Save video file
+      - name: Save generated video
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: video-${{ env.MODE }}-${{ github.run_number }}
           path: |
-            out/final_*.mp4
-            out/thumb_*.jpg
+            daily_news.mp4
+            out/thumbnail.jpg
             out/meta.json
-          if-no-files-found: ignore
+          if-no-files-found: warn
           retention-days: 3
