@@ -15,7 +15,8 @@ def _models(env, defaults):
 TEXT_MODELS = _models("GEMINI_TEXT_MODEL", ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
 TTS_MODELS = _models("GEMINI_TTS_MODEL", ["gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"])
 VOICE = os.getenv("GEMINI_VOICE", "Charon")
-STYLE = "Read like a calm, professional news anchor, medium pace, neutral tone"
+STYLE = ("Speak in clear, natural Nepali (ne-NP) with the pronunciation and intonation of a native Nepali news anchor "
+         "from Kathmandu. This is Nepali, NOT Hindi. Read like a calm, professional news anchor, medium pace, neutral tone")
 _client = None
 _good_tts = None
 
@@ -37,7 +38,7 @@ For each chosen item return JSON object:
              "accident" (accidents, disasters, deaths, fires, crime), "international" (news about other countries / world),
              "sports",
  "headline": Nepali, ONE short clear line, maximum 48 characters, no quotes,
- "narration": Nepali, 2 short sentences (maximum 35 words) for a news anchor, using ONLY facts from the item.
+ "narration": pure natural spoken Nepali (no Hindi words or Hindi grammar), 2 short sentences (maximum 35 words) for a news anchor, using ONLY facts from the item.
 Return ONLY a JSON array.
 
 ITEMS:
@@ -65,7 +66,7 @@ def _short(t, n=48):
 
 def _ask_json(prompt):
     for model in TEXT_MODELS:
-        for a in range(5):
+        for a in range(3):
             try:
                 r = client().models.generate_content(
                     model=model,
@@ -80,7 +81,7 @@ def _ask_json(prompt):
                 print(f"text {model} try {a + 1}:", str(ex)[:200])
                 if "400" in str(ex) or "404" in str(ex):
                     break
-                time.sleep(15 * (a + 1))
+                time.sleep(10 * (a + 1))
     return None
 
 
@@ -121,33 +122,36 @@ def pick(cands, n=22):
 
 def _tts_call(model, text):
     key = os.environ["GEMINI_API_KEY"]
-    body = {
-        "contents": [{"parts": [{"text": f"{STYLE}:\n{text}"}]}],
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {
-                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE}}
-            },
-        },
-    }
     last = None
-    for ver in ("v1beta", "v1alpha"):
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/{ver}/models/{model}:generateContent",
-            headers={"x-goog-api-key": key},
-            json=body,
-            timeout=120,
-        )
-        if r.status_code == 200:
-            d = r.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
-            return base64.b64decode(d)
-        last = f"{r.status_code} {r.text[:300]}"
+    for use_lang in (True, False):
+        speech = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE}}}
+        if use_lang:
+            speech["languageCode"] = "ne-NP"
+        body = {
+            "contents": [{"parts": [{"text": f"{STYLE}:\n{text}"}]}],
+            "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": speech},
+        }
+        for ver in ("v1beta", "v1alpha"):
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/{ver}/models/{model}:generateContent",
+                headers={"x-goog-api-key": key}, json=body, timeout=120)
+            if r.status_code == 200:
+                d = r.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
+                return base64.b64decode(d)
+            last = f"{r.status_code} {r.text[:1500]}"
+            if r.status_code == 429:
+                raise RuntimeError(last)  # do not burn more quota
     raise RuntimeError(last)
 
 
-def tts(text, path):
+def _retry_delay(msg):
+    m = re.search(r"retry in ([0-9.]+)s", msg) or re.search(r'"retryDelay":\s*"([0-9.]+)s"', msg)
+    return float(m.group(1)) if m else 30.0
+
+
+def tts_gemini(text, path):
     global _good_tts
-    models = [_good_tts] if _good_tts else TTS_MODELS
+    models = ([_good_tts] + [m for m in TTS_MODELS if m != _good_tts]) if _good_tts else list(TTS_MODELS)
     last = None
     for model in models:
         for a in range(4):
@@ -161,12 +165,47 @@ def tts(text, path):
                 if _good_tts != model:
                     print("TTS model ok:", model)
                 _good_tts = model
-                time.sleep(2)
+                time.sleep(float(os.getenv("TTS_GAP", "8")))
                 return
             except Exception as ex:
                 last = ex
-                print(f"TTS {model} try {a + 1}:", str(ex)[:300])
-                if "400" in str(ex) or "404" in str(ex):
+                msg = str(ex)
+                print(f"TTS {model} try {a + 1}:", msg[:600])
+                if "PerDay" in msg or "per day" in msg.lower():
+                    break  # daily quota -> next model
+                if "429" in msg:
+                    wait = min(_retry_delay(msg) + 3, 75)
+                    print(f"quota wait {wait:.0f}s")
+                    time.sleep(wait)
+                    continue
+                if "400" in msg or "404" in msg:
                     break
                 time.sleep(8 * (a + 1))
     raise RuntimeError(f"TTS failed: {last}")
+
+
+def _tts_edge_all(texts, paths):
+    import asyncio, subprocess
+    import edge_tts
+    voice = os.getenv("EDGE_VOICE", "ne-NP-SagarNeural")
+
+    async def one(t, p):
+        mp3 = p + ".mp3"
+        await edge_tts.Communicate(t, voice).save(mp3)
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp3, "-ar", "24000", "-ac", "1", p], check=True)
+
+    for t, p in zip(texts, paths):
+        asyncio.run(one(t, p))
+
+
+def tts_all(texts, paths):
+    """All narration with ONE voice: Gemini first, edge-tts (free Nepali voice) if Gemini fails."""
+    if os.getenv("TTS_ENGINE", "").lower() != "edge":
+        try:
+            for t, p in zip(texts, paths):
+                tts_gemini(t, p)
+            return "gemini"
+        except Exception as ex:
+            print("Gemini TTS failed -> using edge-tts:", str(ex)[:300])
+    _tts_edge_all(texts, paths)
+    return "edge"
