@@ -1231,15 +1231,47 @@ def normalize_extra(input_path, output_path):
 # CONCATENATE AND ADD BACKGROUND MUSIC
 # ============================================================
 
+
+# ============================================================
+# CONCATENATE AND ADD BACKGROUND MUSIC
+# ============================================================
+
+def is_valid_audio(path):
+    """Audio file FFmpeg ले पढ्न सक्छ कि सक्दैन जाँच गर्ने।"""
+
+    if not os.path.isfile(path):
+        return False
+
+    if os.path.getsize(path) < 1024:
+        return False
+
+    try:
+        result = run([
+            FFMPEG,
+            "-v", "error",
+            "-i", path,
+            "-t", "3",
+            "-f", "null",
+            "-"
+        ], check=False)
+
+        return result.returncode == 0
+
+    except Exception:
+        return False
+
+
 def concat_and_mix(clips, output_path):
     if not clips:
         raise RuntimeError("जोड्नका लागि भिडियो क्लिप छैन।")
 
+    # 1. Intro validation
     intro = normalize_extra(
         "Intro video .mp4",
         os.path.join(OUT, "intro_normalized.mp4")
     )
 
+    # 2. Outro validation
     outro = normalize_extra(
         "outro_thank_you.mp4",
         os.path.join(OUT, "outro_normalized.mp4")
@@ -1255,6 +1287,7 @@ def concat_and_mix(clips, output_path):
     if outro:
         all_clips.append(outro)
 
+    # 3. Join all video clips
     concat_file = os.path.join(OUT, "concat.txt")
 
     with open(concat_file, "w", encoding="utf-8") as f:
@@ -1263,6 +1296,8 @@ def concat_and_mix(clips, output_path):
             f.write(f"file '{safe_path}'\n")
 
     joined = os.path.join(OUT, "joined.mp4")
+
+    log("सबै समाचार भिडियो जोडिँदै...")
 
     run([
         FFMPEG, "-y",
@@ -1281,34 +1316,66 @@ def concat_and_mix(clips, output_path):
         joined
     ])
 
-    music = "News background.mp3"
+    if not os.path.exists(joined) or os.path.getsize(joined) < 1024:
+        raise RuntimeError("मुख्य Joined Video तयार हुन सकेन।")
 
-    if not os.path.exists(music):
+    # 4. NEW BACKGROUND MUSIC FILE
+    music = "for news .mp3"
+
+    # 5. Check music validity
+    if not is_valid_audio(music):
+        log(
+            f"Background Music उपलब्ध छैन वा Invalid छ: {music}"
+        )
+        log("Music बिना मुख्य समाचार भिडियो तयार गरिँदैछ।")
+
         shutil.copy2(joined, output_path)
         return output_path
 
-    run([
-        FFMPEG, "-y",
-        "-i", joined,
-        "-stream_loop", "-1",
-        "-i", music,
-        "-filter_complex",
-        (
-            f"[1:a]volume={MUSIC_GAIN},"
-            "aresample=44100[music];"
-            "[0:a][music]amix=inputs=2:"
-            "duration=first:dropout_transition=2[a]"
-        ),
-        "-map", "0:v",
-        "-map", "[a]",
-        "-c:v", "copy",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-shortest",
-        output_path
-    ])
+    # 6. Mix background music with original news audio
+    log("for news .mp3 Background Music प्रयोग हुँदैछ...")
+
+    try:
+        run([
+            FFMPEG, "-y",
+            "-i", joined,
+            "-stream_loop", "-1",
+            "-i", music,
+            "-filter_complex",
+            (
+                f"[1:a]volume={MUSIC_GAIN},"
+                "aresample=44100[music];"
+                "[0:a]aresample=44100[voice];"
+                "[voice][music]amix=inputs=2:"
+                "duration=first:"
+                "dropout_transition=2:"
+                "normalize=0[a]"
+            ),
+            "-map", "0:v",
+            "-map", "[a]",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", "44100",
+            "-ac", "2",
+            "-shortest",
+            "-movflags", "+faststart",
+            output_path
+        ])
+
+        if not os.path.exists(output_path) or os.path.getsize(output_path) < 1024:
+            raise RuntimeError("Mixed video फाइल बनेन।")
+
+        log("Background Music सफलतापूर्वक जोडियो।")
+
+    except Exception as e:
+        log(f"Background Music Mix असफल: {e}")
+        log("Music बिना मुख्य भिडियो सुरक्षित गरिँदैछ।")
+
+        shutil.copy2(joined, output_path)
 
     return output_path
+
 
 
 # ============================================================
