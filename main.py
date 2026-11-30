@@ -18,6 +18,47 @@ def nepali_date(now):
         return f"{DAYS[now.weekday()]}, {render.nd(now.strftime('%Y-%m-%d'))}"
 
 
+ORDER = ["politics", "accident", "international", "sports"]
+QUOTA = {"politics": 3, "accident": 2, "international": 3, "sports": 2}
+HEAD = {"politics": "राष्ट्रिय / राजनीति", "accident": "दुर्घटना", "international": "अन्तर्राष्ट्रिय", "sports": "खेलकुद"}
+
+
+def cat_of(s):
+    c = s.get("category", "politics")
+    return c if c in ORDER else "politics"
+
+
+def select(ranked):
+    """Pick 10 stories (politics -> accident -> international -> sports), only ones with a usable photo."""
+    chosen, used = [], set()
+
+    def take(s):
+        if s["link"] in used:
+            return False
+        used.add(s["link"])
+        p = f"{WORK}/photo_{len(chosen)}.jpg"
+        if news.download_photo(s["image"], p):
+            s["photo"] = p
+            chosen.append(s)
+            return True
+        print("photo failed, skipped:", s["title"])
+        return False
+
+    for c in ORDER:
+        n = 0
+        for s in ranked:
+            if n >= QUOTA[c] or len(chosen) >= TARGET:
+                break
+            if cat_of(s) == c and s["link"] not in used and take(s):
+                n += 1
+    for s in ranked:  # fill the rest
+        if len(chosen) >= TARGET:
+            break
+        take(s)
+    chosen.sort(key=lambda s: ORDER.index(cat_of(s)))
+    return chosen
+
+
 def mmss(sec):
     return f"{int(sec // 60)}:{int(sec % 60):02d}"
 
@@ -33,16 +74,7 @@ def main():
         print("Not enough fresh news with photos; skipping."); return
     ranked = ai.pick(cands)
 
-    stories = []
-    for s in ranked:
-        if len(stories) >= TARGET:
-            break
-        p = f"{WORK}/photo_{len(stories)}.jpg"
-        if news.download_photo(s["image"], p):
-            s["photo"] = p
-            stories.append(s)
-        else:
-            print("photo failed, skipped:", s["title"])
+    stories = select(ranked)
     if len(stories) < MINIMUM:
         print("Too few stories with usable photos; skipping."); return
     total = len(stories)
@@ -59,11 +91,8 @@ def main():
     texts = [f"नमस्कार! यहाँ {date_str}, {edition} मुख्य {render.nd(total)} समाचार प्रस्तुत छन्।"] + \
             [s["narration"] for s in stories] + \
             ["हेर्नुभएकोमा धन्यवाद। थप समाचारका लागि च्यानल सब्स्क्राइब गर्नुहोस्। समाचार स्रोत: अनलाइनखबर र सेतोपाटी।"]
-    wavs = []
-    for i, t in enumerate(texts):
-        p = f"{WORK}/narr_{i}.wav"
-        ai.tts(t, p)
-        wavs.append(p)
+    wavs = [f"{WORK}/narr_{i}.wav" for i in range(len(texts))]
+    print("TTS engine used:", ai.tts_all(texts, wavs))
 
     # timeline
     n = len(texts)
@@ -89,7 +118,12 @@ def main():
 
     # description (with credits)
     lines = [f"{edition} मुख्य {render.nd(total)} समाचार | {date_str}", ""]
+    last = None
     for i, s in enumerate(stories):
+        c = cat_of(s)
+        if c != last:
+            lines += ["", f"▶ {HEAD[c]}"]
+            last = c
         lines += [f"{mmss(starts[i + 1])} {s['headline']}", f"   स्रोत: {s['source']} — {s['link']}"]
     lines += ["", "क्रेडिट:",
               "समाचार स्रोत: अनलाइनखबर (https://www.onlinekhabar.com) र सेतोपाटी (https://www.setopati.com)",
