@@ -1,27 +1,44 @@
 name: News Video
+
 on:
   schedule:
-    - cron: "15 1 * * *"
-    - cron: "15 8 * * *"
-    - cron: "15 13 * * *"
+    - cron: "45 0 * * *"    # 06:30 Nepal  -> 7 baje sammaa ready (bihan)
+    - cron: "45 7 * * *"    # 13:30 Nepal  -> 2 baje (diuso)
+    - cron: "45 12 * * *"   # 18:30 Nepal  -> 7 baje (sanjh)
   workflow_dispatch:
+    inputs:
+      slot:
+        description: "morning / afternoon / evening (khali rakhda automatic)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  video:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: |
+      - name: Install ffmpeg + Nepali font
+        run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-noto-core libraqm0 libfribidi0 libharfbuzz0b
       - run: pip install -r requirements.txt
-      - name: Build and upload
+      - name: Make video and publish
         env:
+          SLOT: ${{ github.event.inputs.slot }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GEMINI_TTS_MODEL: ${{ vars.GEMINI_TTS_MODEL }}
+          MUSIC_VOLUME: ${{ vars.MUSIC_VOLUME }}
+          UPLOAD_PRIVACY: ${{ vars.UPLOAD_PRIVACY }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
@@ -30,5 +47,5 @@ jobs:
         if: always()
         with:
           name: output
-          path: out/
+          path: output/
           retention-days: 3
