@@ -4,6 +4,8 @@ import news, ai, render, youtube
 
 NPT = timezone(timedelta(hours=5, minutes=45))
 TARGET, MINIMUM = 10, 4
+INTRO = os.getenv("INTRO", "0") == "1"   # set INTRO=1 / OUTRO=1 in the workflow to add title/credit cards
+OUTRO = os.getenv("OUTRO", "0") == "1"
 WORK, OUT = "build", "out"
 BS_MONTHS = ["बैशाख", "जेठ", "असार", "साउन", "भदौ", "असोज", "कात्तिक", "मंसिर", "पुस", "माघ", "फागुन", "चैत"]
 DAYS = ["सोमबार", "मंगलबार", "बुधबार", "बिहीबार", "शुक्रबार", "शनिबार", "आइतबार"]
@@ -81,31 +83,41 @@ def main():
 
     # images
     render.make_transparent(f"{WORK}/clear.png")
-    render.make_intro(f"{WORK}/intro.png", edition, date_str, total)
-    render.make_outro(f"{WORK}/outro.png", date_str)
+    if INTRO:
+        render.make_intro(f"{WORK}/intro.png", edition, date_str, total)
+    if OUTRO:
+        render.make_outro(f"{WORK}/outro.png", date_str)
     for i, s in enumerate(stories, 1):
         render.make_slide(s["photo"], s, i, total, edition, date_str, f"{WORK}/bg_{i}.png", f"{WORK}/ov_{i}.png")
     render.make_thumb(stories[0]["photo"], stories[0]["headline"], edition, date_str, total, f"{OUT}/thumb.jpg")
 
-    # narration
-    texts = [f"नमस्कार! यहाँ {date_str}, {edition} मुख्य {render.nd(total)} समाचार प्रस्तुत छन्।"] + \
-            [s["narration"] for s in stories] + \
-            ["हेर्नुभएकोमा धन्यवाद। थप समाचारका लागि च्यानल सब्स्क्राइब गर्नुहोस्। समाचार स्रोत: अनलाइनखबर र सेतोपाटी।"]
+    # narration (like the reference video: news starts directly, no intro/outro card unless INTRO/OUTRO=1)
+    texts, bgs, ovs = [], [], []
+    if INTRO:
+        texts.append(f"नमस्कार! यहाँ {date_str}, {edition} मुख्य {render.nd(total)} समाचार प्रस्तुत छन्।")
+        bgs.append(f"{WORK}/intro.png"); ovs.append(f"{WORK}/clear.png")
+    for i, s in enumerate(stories, 1):
+        texts.append(s["narration"])
+        bgs.append(f"{WORK}/bg_{i}.png"); ovs.append(f"{WORK}/ov_{i}.png")
+    if OUTRO:
+        texts.append("हेर्नुभएकोमा धन्यवाद। थप समाचारका लागि च्यानल सब्स्क्राइब गर्नुहोस्। समाचार स्रोत: अनलाइनखबर र सेतोपाटी।")
+        bgs.append(f"{WORK}/outro.png"); ovs.append(f"{WORK}/clear.png")
     wavs = [f"{WORK}/narr_{i}.wav" for i in range(len(texts))]
     print("TTS engine used:", ai.tts_all(texts, wavs))
 
     # timeline
     n = len(texts)
-    bgs = [f"{WORK}/intro.png"] + [f"{WORK}/bg_{i}.png" for i in range(1, total + 1)] + [f"{WORK}/outro.png"]
-    ovs = [f"{WORK}/clear.png"] + [f"{WORK}/ov_{i}.png" for i in range(1, total + 1)] + [f"{WORK}/clear.png"]
-    lead = [0.8] + [render.T + 0.15] * (n - 1)
-    tail = [0.6] * (n - 1) + [3.5]
+    off = 1 if INTRO else 0  # index of the first story clip
+    lead = [(0.8 if (INTRO and i == 0) else (render.T + 0.15 if i > 0 else 0.6)) for i in range(n)]
+    tail = [0.6] * n
+    tail[-1] = 3.5 if OUTRO else 1.8
     durs = [lead[i] + render.wav_dur(wavs[i]) + tail[i] for i in range(n)]
     starts = [0.0]
     for i in range(1, n):
         starts.append(starts[-1] + durs[i - 1] - render.T)
     total_len = starts[-1] + durs[-1]
     narr_starts = [starts[i] + lead[i] for i in range(n)]
+    fade_at = ({1} if INTRO else set()) | ({n - 1} if OUTRO else set())
 
     clips = []
     for i in range(n):
@@ -114,7 +126,7 @@ def main():
         clips.append(c)
     render.build_audio(wavs, narr_starts, starts, total_len, f"{WORK}/mix.wav")
     video = f"{OUT}/news.mp4"
-    render.build_video(clips, starts, total_len, f"{WORK}/mix.wav", video)
+    render.build_video(clips, starts, total_len, f"{WORK}/mix.wav", video, fade_at)
 
     # description (with credits)
     lines = [f"{edition} मुख्य {render.nd(total)} समाचार | {date_str}", ""]
@@ -124,7 +136,7 @@ def main():
         if c != last:
             lines += ["", f"▶ {HEAD[c]}"]
             last = c
-        lines += [f"{mmss(starts[i + 1])} {s['headline']}", f"   स्रोत: {s['source']} — {s['link']}"]
+        lines += [f"{mmss(starts[i + off])} {s['headline']}", f"   स्रोत: {s['source']} — {s['link']}"]
     lines += ["", "क्रेडिट:",
               "समाचार स्रोत: अनलाइनखबर (https://www.onlinekhabar.com) र सेतोपाटी (https://www.setopati.com)",
               "तस्बिरहरू: सम्बन्धित समाचार स्रोतहरू",
