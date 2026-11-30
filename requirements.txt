@@ -2,7 +2,7 @@ requests
 feedparser
 Pillow
 imageio-ffmpeg
+edge-tts
 google-api-python-client
 google-auth
-google-auth-httplib2
 nepali-datetime
