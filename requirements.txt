@@ -1,8 +1,0 @@
-requests
-feedparser
-Pillow
-imageio-ffmpeg
-edge-tts
-google-api-python-client
-google-auth
-nepali-datetime
