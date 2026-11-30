@@ -1,93 +1,117 @@
-import re, html, io, requests, feedparser
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone, timedelta
+"""Onlinekhabar + Setopati bata news (photo bhayeko matra) tanne."""
+import os, io, re, time, calendar, datetime as dt
+import feedparser, requests
 from bs4 import BeautifulSoup
 from PIL import Image
 
-UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36",
-      "Accept-Language": "ne,en;q=0.8"}
-FEEDS = [("अनलाइनखबर", "https://www.onlinekhabar.com/feed", "onlinekhabar.com"),
-         ("सेतोपाटी", "https://www.setopati.com/feed", "setopati.com")]
-WINDOW_HOURS = 8
+NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
+
+SOURCES = [
+    {"name": "अनलाइनखबर", "feeds": ["https://www.onlinekhabar.com/feed"]},
+    {"name": "सेतोपाटी", "feeds": ["https://www.setopati.com/feed", "https://www.setopati.com/rss"]},
+]
 
 
-def _clean(t):
-    return re.sub(r"\s+", " ", html.unescape(BeautifulSoup(t or "", "html.parser").get_text(" "))).strip()
+def _get(url, **kw):
+    return requests.get(url, headers=UA, timeout=30, **kw)
 
 
-def _feed_image(e):
-    for m in list(e.get("media_content", [])) + list(e.get("media_thumbnail", [])):
-        if m.get("url"):
-            return m["url"]
-    for l in e.get("links", []):
-        if l.get("type", "").startswith("image") and l.get("href"):
-            return l["href"]
-    blob = e.get("summary", "") + "".join(c.get("value", "") for c in e.get("content", []))
-    m = re.search(r'<img[^>]+src=["\']([^"\']+)', blob)
-    return m.group(1) if m else None
-
-
-def _og_image(url):
-    try:
-        r = requests.get(url, headers=UA, timeout=20)
-        s = BeautifulSoup(r.text, "html.parser")
-        t = s.find("meta", property="og:image") or s.find("meta", attrs={"name": "twitter:image"})
-        return t["content"] if t and t.get("content") else None
-    except Exception:
+def _entry_time(e):
+    t = e.get("published_parsed") or e.get("updated_parsed")
+    if not t:
         return None
+    return dt.datetime.fromtimestamp(calendar.timegm(t), tz=dt.timezone.utc)
 
 
-def fetch_candidates():
-    """News from the last 8 hours only, and only items that have a photo."""
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=WINDOW_HOURS)
-    items = []
-    for name, url, dom in FEEDS:
+def _read_feed(src):
+    for url in src["feeds"]:
         try:
-            feed = feedparser.parse(requests.get(url, headers=UA, timeout=25).content)
+            r = _get(url)
+            fp = feedparser.parse(r.content)
+            if fp.entries:
+                return fp.entries
         except Exception as ex:
-            print("feed error", name, ex)
-            continue
-        n = 0
-        for e in feed.entries:
-            ts = e.get("published_parsed") or e.get("updated_parsed")
-            if not ts:
-                continue
-            dt = datetime(*ts[:6], tzinfo=timezone.utc)
-            if dt < cutoff:
-                continue
-            items.append(dict(source=name, domain=dom, title=_clean(e.get("title")), link=e.get("link"),
-                              summary=_clean(e.get("summary"))[:400], published=dt, image=_feed_image(e)))
-            n += 1
-        print(name, "fresh items:", n)
-    items.sort(key=lambda x: x["published"], reverse=True)
-    items = [i for i in items if i["title"]]
-    # keep at most 20 per source
-    keep, cnt = [], {}
-    for i in items:
-        cnt[i["source"]] = cnt.get(i["source"], 0) + 1
-        if cnt[i["source"]] <= 20:
-            keep.append(i)
-
-    def fill(i):
-        if not i["image"]:
-            i["image"] = _og_image(i["link"])
-        return i
-    with ThreadPoolExecutor(8) as ex:
-        keep = list(ex.map(fill, keep))
-    keep = [i for i in keep if i["image"]]  # no photo -> no news
-    print("candidates with photo:", len(keep))
-    return keep
+            print("feed error", url, ex)
+    return []
 
 
-def download_photo(url, path):
+def _page_info(url):
+    """article page bata og:image ra text nikalne"""
     try:
-        r = requests.get(url, headers=UA, timeout=25)
-        if r.status_code != 200 or len(r.content) < 15000:
-            return False
+        r = _get(url)
+        soup = BeautifulSoup(r.text, "html.parser")
+    except Exception as ex:
+        print("page error", url, ex)
+        return None, ""
+    img = None
+    m = soup.find("meta", property="og:image")
+    if m and m.get("content"):
+        img = m["content"]
+    paras = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
+    text = " ".join(p for p in paras if len(p) > 40)[:1800]
+    return img, text
+
+
+def _download_photo(url, path):
+    try:
+        r = _get(url)
         im = Image.open(io.BytesIO(r.content)).convert("RGB")
-        if im.width < 500 or im.height < 280:
-            return False
-        im.save(path, quality=95)
-        return True
-    except Exception:
+    except Exception as ex:
+        print("img error", url, ex)
         return False
+    w, h = im.size
+    if w < 480 or h < 270:
+        return False
+    # logo/watermark hatauna: tala 8%, dayan-bayan 3% crop
+    im = im.crop((int(w * 0.03), 0, int(w * 0.97), int(h * 0.92)))
+    im.save(path, quality=92)
+    return True
+
+
+def get_stories(since_utc, limit, workdir):
+    os.makedirs(workdir, exist_ok=True)
+    pools = []
+    for src in SOURCES:
+        items = []
+        for e in _read_feed(src):
+            t = _entry_time(e)
+            if t and t >= since_utc:
+                items.append((t, src["name"], e))
+        items.sort(key=lambda x: x[0], reverse=True)
+        pools.append(items)
+        print(src["name"], "window ma news:", len(items))
+
+    # duita source lai mix garne (round robin)
+    order = []
+    for i in range(max((len(p) for p in pools), default=0)):
+        for p in pools:
+            if i < len(p):
+                order.append(p[i])
+
+    stories, seen = [], set()
+    for t, name, e in order:
+        if len(stories) >= limit:
+            break
+        title = re.sub(r"\s+", " ", e.get("title", "")).strip()
+        key = re.sub(r"\W+", "", title)[:25]
+        if not title or key in seen:
+            continue
+        link = e.get("link")
+        img, text = _page_info(link)
+        if not img:
+            for mc in e.get("media_content", []) or []:
+                img = mc.get("url")
+        if not img:
+            continue
+        path = os.path.join(workdir, f"photo_{len(stories):02d}.jpg")
+        if not _download_photo(img, path):
+            continue
+        if not text:
+            text = BeautifulSoup(e.get("summary", ""), "html.parser").get_text(" ", strip=True)
+        seen.add(key)
+        stories.append({"title": title, "text": text, "source": name, "photo": path,
+                        "link": link, "time": t.astimezone(NPT)})
+        time.sleep(0.5)
+    print("photo sahit news:", len(stories))
+    return stories
