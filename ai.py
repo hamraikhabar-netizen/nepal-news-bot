@@ -2,11 +2,19 @@ import os, json, time, wave, base64, re
 from google import genai
 from google.genai import types
 
-TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
-TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
+def _models(env, defaults):
+    out = []
+    for m in [os.getenv(env)] + defaults:
+        if m and m not in out:
+            out.append(m)
+    return out
+
+TEXT_MODELS = _models("GEMINI_TEXT_MODEL", ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"])
+TTS_MODELS = _models("GEMINI_TTS_MODEL", ["gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"])
 VOICE = os.getenv("GEMINI_VOICE", "Charon")
 STYLE = "Read like a calm, professional news anchor, medium pace, neutral tone"
 _client = None
+_good_tts = None
 
 
 def client():
@@ -35,15 +43,30 @@ def _short(t, n=48):
     return t[:n].rsplit(" ", 1)[0]
 
 
+def _ask_json(prompt):
+    for model in TEXT_MODELS:
+        for a in range(3):
+            try:
+                r = client().models.generate_content(
+                    model=model, contents=prompt,
+                    config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3))
+                txt = re.sub(r"^```(?:json)?|```$", "", r.text.strip()).strip()
+                print("text model ok:", model)
+                return json.loads(txt)
+            except Exception as ex:
+                print(f"text {model} try {a + 1}:", str(ex)[:200])
+                if "400" in str(ex) or "404" in str(ex):
+                    break  # wrong model/args -> next model
+                time.sleep(10 * (a + 1))
+    return None
+
+
 def pick(cands, n=16):
     items = [dict(id=i, source=c["source"], title=c["title"], text=c["summary"]) for i, c in enumerate(cands)]
     out, seen = [], set()
-    try:
-        r = client().models.generate_content(
-            model=TEXT_MODEL, contents=PROMPT.format(n=n) + json.dumps(items, ensure_ascii=False),
-            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3))
-        data = json.loads(re.sub(r"^```(?:json)?|```$", "", r.text.strip()).strip())
-        for d in data:
+    data = _ask_json(PROMPT.format(n=n) + json.dumps(items, ensure_ascii=False))
+    for d in data or []:
+        try:
             i = int(d["id"])
             if i in seen or i >= len(cands):
                 continue
@@ -52,9 +75,10 @@ def pick(cands, n=16):
             s["headline"] = d["headline"].strip()
             s["narration"] = d["narration"].strip()
             out.append(s)
-    except Exception as ex:
-        print("Gemini text failed, fallback:", ex)
-    if len(out) < 10:  # fallback: interleave sources
+        except Exception:
+            continue
+    if len(out) < 10:  # fallback: use feed titles
+        print("using fallback headlines")
         for c in cands:
             if len(out) >= n:
                 break
@@ -67,25 +91,33 @@ def pick(cands, n=16):
     return out
 
 
+def _tts_call(model, text):
+    r = client().models.generate_content(
+        model=model, contents=f"{STYLE}:\n{text}",
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)))))
+    pcm = r.candidates[0].content.parts[0].inline_data.data
+    return base64.b64decode(pcm) if isinstance(pcm, str) else pcm
+
+
 def tts(text, path):
+    global _good_tts
+    models = [_good_tts] if _good_tts else TTS_MODELS
     last = None
-    for a in range(5):
-        try:
-            r = client().models.generate_content(
-                model=TTS_MODEL, contents=f"{STYLE}:\n{text}",
-                config=types.GenerateContentConfig(
-                    response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)))))
-            pcm = r.candidates[0].content.parts[0].inline_data.data
-            if isinstance(pcm, str):
-                pcm = base64.b64decode(pcm)
-            with wave.open(path, "wb") as w:
-                w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000); w.writeframes(pcm)
-            time.sleep(2)
-            return
-        except Exception as ex:
-            last = ex
-            print("TTS retry", a + 1, ex)
-            time.sleep(8 * (a + 1))
-    raise RuntimeError(f"TTS failed: {last}")
+    for model in models:
+        for a in range(4):
+            try:
+                pcm = _tts_call(model, text)
+                with wave.open(path, "wb") as w:
+                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000); w.writeframes(pcm)
+                if _good_tts != model:
+                    print("TTS model ok:", model)
+                _good_tts = model
+                time.sleep(2)
+                return
+            except Exception as ex:
+                last = ex
+                print(f"TTS {model} try {a + 1}:", str(ex)[:200])
+                if "400" in str(ex) or "404" in
