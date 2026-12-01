@@ -4,12 +4,11 @@ on:
   schedule:
     # video banna ~15-20 min lagchha; 7:00 / 14:00 / 19:00 (Nepal time) ma publish huna alikati aghi suru
     - cron: "30 0 * * *"    # 6:15 AM NPT  -> 7 AM bulletin
-    - cron: "30 7 * * *"    # 1:15 PM NPT  -> 2 PM bulletin
     - cron: "30 12 * * *"   # 6:15 PM NPT  -> 7 PM bulletin
   workflow_dispatch:
     inputs:
       slot:
-        description: "morning / afternoon / evening"
+        description: "morning / evening"
         default: "morning"
 
 permissions:
