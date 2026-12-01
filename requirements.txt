@@ -1,6 +1,6 @@
 feedparser
 requests
 Pillow
-google-genai
+google-genai>=2.25.0
 google-api-python-client
 google-auth
