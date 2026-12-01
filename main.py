@@ -29,28 +29,22 @@ PRIVACY = env("UPLOAD_PRIVACY", "private")
 FEEDS = [
     "https://www.onlinekhabar.com/feed",
     "https://www.setopati.com/feed",
-    "https://ratopati.com/feed",
-    "https://www.nepalkhabar.com/feed",
-    "https://www.annapurnapost.com/rss",
-    "https://www.ekantipur.com/rss",
 ]
 
 # ---------------------------------------------------------------- slot
 def get_slot():
     s = env("SLOT")
-    if s in ("morning", "afternoon", "evening"):
+    if s in ("morning", "evening"):
         return s
-    h = datetime.now(NPT).hour
-    return "morning" if h < 11 else ("afternoon" if h < 17 else "evening")
+    return "morning" if datetime.now(NPT).hour < 12 else "evening"
 
 SLOT = get_slot()
-if SLOT == "evening":
-    MAX_AGE = int(env("MAX_AGE_HOURS_EVENING", "12"))
-    MAX_STORIES = int(env("MAX_STORIES_EVENING", "20"))
-else:
-    MAX_AGE = int(env("MAX_AGE_HOURS", "6"))
-    MAX_STORIES = int(env("MAX_STORIES", "10"))
-SLOT_NE = {"morning": "बिहानको", "afternoon": "दिउँसोको", "evening": "साँझको"}[SLOT]
+MAX_AGE = int(env("MAX_AGE_HOURS", "10"))
+MAX_STORIES = int(env("MAX_STORIES", "10"))
+SLOT_NE = {"morning": "बिहानको", "evening": "साँझको"}[SLOT]
+EDGE_VOICE = env("EDGE_VOICE", "ne-NP-SagarNeural")
+EDGE_RATE = env("EDGE_RATE", "+15%")
+USE_GEMINI_IMAGE = env("USE_GEMINI_IMAGE", "0") == "1"
 
 def sh(cmd):
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -107,7 +101,7 @@ def fetch_candidates(posted):
 
 def pick_stories(client, cands):
     items = [{"id": i, "title": c["title"], "summary": c["summary"]} for i, c in enumerate(cands)]
-    prompt = f"""You are the editor of a Nepali TV news bulletin. From the candidate items below choose the {MAX_STORIES} most important stories (fewer only if not enough qualify).
+    prompt = f"""You are the editor of a Nepali TV news bulletin. From the candidate items below choose the {MAX_STORIES} most famous / most talked-about / most important stories (stories covered by both sites or of big public interest rank higher) (fewer only if not enough qualify).
 
 ONLY allowed categories: national_politics, accident (durghatana/disasters/crime incidents), international_politics, sports.
 REJECT feature stories, lifestyle, entertainment, opinion, business-promotions, horoscope, health tips, and anything else.
@@ -124,8 +118,16 @@ Return ONLY a JSON array.
 
 Candidates:
 {json.dumps(items, ensure_ascii=False)}"""
-    r = client.models.generate_content(model=MODEL, contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3))
+    r, err = None, None
+    for m in [MODEL] + [x for x in env("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash-lite,gemini-2.5-flash").split(",") if x]:
+        try:
+            r = client.models.generate_content(model=m, contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3))
+            break
+        except Exception as ex:
+            err = ex; print(f"selection model {m} failed:", str(ex)[:200])
+    if r is None:
+        raise err
     data = json.loads(r.text)
     if isinstance(data, dict):
         data = next(iter(data.values()))
@@ -161,6 +163,7 @@ def og_image(link):
 def ai_image(client, prompt):
     full = f"Photorealistic news photograph, 16:9, natural lighting, no text, no logos, no watermark. {prompt}"
     try:
+        if not USE_GEMINI_IMAGE: raise RuntimeError("gemini image disabled (free quota saver)")
         r = client.models.generate_content(model=IMG_MODEL, contents=full,
             config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]))
         for p in r.candidates[0].content.parts:
@@ -236,7 +239,7 @@ def make_overlay(headline, path):
 # ---------------------------------------------------------------- audio / video
 STYLE = "formal Nepali TV news anchor, clear, confident, steady and slightly brisk"
 
-def tts(client, text, out_wav):
+def tts_gemini(client, text, out_wav):
     import base64
     last = None
     for a in range(5):
@@ -268,8 +271,36 @@ def tts(client, text, out_wav):
                     wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(pcm)
             return
         except Exception as ex:
-            last = ex; print("tts retry:", str(ex)[:200]); time.sleep(6 * (a + 1))
+            last = ex; print("tts retry:", str(ex)[:200])
+            if "PerDay" in str(ex): raise
+            time.sleep(6 * (a + 1))
     raise last
+
+def tts_edge(text, out_wav):
+    import asyncio, edge_tts
+    mp3 = Path(str(out_wav) + ".mp3")
+    async def go():
+        await edge_tts.Communicate(text, EDGE_VOICE, rate=EDGE_RATE).save(str(mp3))
+    last = None
+    for a in range(3):
+        try:
+            asyncio.run(go())
+            if mp3.exists() and mp3.stat().st_size > 2000:
+                sh(["ffmpeg", "-y", "-i", str(mp3), "-ar", "44100", "-ac", "1", str(out_wav)])
+                return
+        except Exception as ex:
+            last = ex; time.sleep(3 * (a + 1))
+    raise last or RuntimeError("edge tts empty")
+
+def tts(client, text, out_wav):
+    """Free Microsoft Edge Nepali voice first; Gemini TTS only as fallback."""
+    try:
+        tts_edge(text, out_wav); return
+    except Exception as ex:
+        print("edge tts failed:", str(ex)[:200])
+    raw = Path(str(out_wav) + ".g.wav")
+    tts_gemini(client, text, raw)
+    sh(["ffmpeg", "-y", "-i", str(raw), "-af", f"atempo={SPEED}", "-ar", "44100", "-ac", "1", str(out_wav)])
 
 def duration(p):
     return float(sh(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)]).strip())
@@ -277,7 +308,7 @@ def duration(p):
 def make_clip(i, bg, headline, raw_wav):
     bgp, ovp, vp, clip = WORK / f"bg{i}.jpg", WORK / f"ov{i}.png", WORK / f"v{i}.wav", WORK / f"clip{i}.mp4"
     bg.save(bgp, quality=92); make_overlay(headline, ovp)
-    sh(["ffmpeg", "-y", "-i", str(raw_wav), "-af", f"atempo={SPEED},dynaudnorm,apad=pad_dur=0.4",
+    sh(["ffmpeg", "-y", "-i", str(raw_wav), "-af", "dynaudnorm,apad=pad_dur=0.4",
         "-ar", "44100", "-ac", "2", str(vp)])
     dur = duration(vp)
     sh(["ffmpeg", "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(bgp), "-loop", "1", "-i", str(ovp), "-i", str(vp),
