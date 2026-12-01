@@ -234,22 +234,41 @@ def make_overlay(headline, path):
     im.save(path)
 
 # ---------------------------------------------------------------- audio / video
+STYLE = "formal Nepali TV news anchor, clear, confident, steady and slightly brisk"
+
 def tts(client, text, out_wav):
-    prompt = ("Read the following in Nepali like a professional TV news anchor: formal, clear, confident, "
-              "steady and slightly brisk.\n\n" + text)
+    import base64
     last = None
     for a in range(5):
         try:
-            r = client.models.generate_content(model=TTS_MODEL, contents=prompt,
-                config=types.GenerateContentConfig(response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)))))
-            pcm = r.candidates[0].content.parts[0].inline_data.data
-            with wave.open(str(out_wav), "wb") as wf:
-                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(pcm)
+            if "tts" in TTS_MODEL and TTS_MODEL.startswith("gemini-3"):
+                # Gemini 3.x TTS: Interactions API (google-genai >= 2.25.0)
+                it = client.interactions.create(
+                    model=TTS_MODEL,
+                    input=[{"type": "user_input", "content": [{
+                        "type": "text", "text": text,
+                        "annotations": [{"type": "speech_metadata", "style": STYLE}]}]}],
+                    response_format={"type": "audio"},
+                    generation_config={"speech_config": [{"voice": VOICE}]},
+                )
+                data = base64.b64decode(it.output_audio.data)
+                if data[:4] == b"RIFF":
+                    Path(out_wav).write_bytes(data)
+                else:  # raw PCM 24k mono 16-bit
+                    with wave.open(str(out_wav), "wb") as wf:
+                        wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(data)
+            else:
+                # Gemini 2.5 TTS models
+                r = client.models.generate_content(model=TTS_MODEL, contents=f"Read in Nepali as a {STYLE}:\n\n{text}",
+                    config=types.GenerateContentConfig(response_modalities=["AUDIO"],
+                        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)))))
+                pcm = r.candidates[0].content.parts[0].inline_data.data
+                with wave.open(str(out_wav), "wb") as wf:
+                    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(pcm)
             return
         except Exception as ex:
-            last = ex; time.sleep(8 * (a + 1))
+            last = ex; print("tts retry:", str(ex)[:200]); time.sleep(6 * (a + 1))
     raise last
 
 def duration(p):
