@@ -99,6 +99,45 @@ def fetch_candidates(posted):
     out.sort(key=lambda c: c["ts"], reverse=True)
     return out[:150]
 
+KW = {
+ "national_politics": "प्रधानमन्त्री मन्त्री मन्त्रालय संसद सांसद सरकार राष्ट्रपति दल कांग्रेस एमाले माओवादी रास्वपा नेकपा निर्वाचन चुनाव अदालत सर्वोच्च बजेट संविधान समिति सभापति नेता आयोग".split(),
+ "accident": "दुर्घटना मृत्यु मृत्यु आगलागी बाढी पहिरो विपद् प्रहरी पक्राउ हत्या घाइते बेपत्ता भूकम्प विस्फोट".split(),
+ "international_politics": "अमेरिका चीन भारत रुस युक्रेन इजरायल इरान ट्रम्प मोदी संयुक्त राष्ट्र युद्ध पाकिस्तान बंगलादेश जापान युरोप किम जोङ".split(),
+ "sports": "क्रिकेट फुटबल खेलकुद गोल विकेट पदक खेलाडी प्रतियोगिता टुर्नामेन्ट च्याम्पियन रन".split(),
+}
+
+def _toks(t):
+    return {w for w in re.findall(r"[\u0900-\u097F\w]+", t) if len(w) > 2}
+
+def short_headline(t, n=34):
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) <= n: return t
+    cut = t[:n].rsplit(" ", 1)[0]
+    return cut or t[:n]
+
+def heuristic_pick(cands):
+    """Gemini nachale (quota sakiye) - keyword ra duplicate-check bata free ma chhanne."""
+    scored = []
+    for c in cands:
+        text = c["title"] + " " + c["summary"]
+        cat = next((k for k, ws in KW.items() if any(w in text for w in ws)), None)
+        if not cat: continue
+        tk = _toks(c["title"])
+        dup = sum(1 for o in cands if o is not c and tk and len(tk & _toks(o["title"])) / max(1, len(tk | _toks(o["title"]))) > 0.35)
+        scored.append((dup, c["ts"], cat, c))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)   # dherai site ma aayeko pahile, ani naya
+    res, seen = [], []
+    for dup, ts, cat, c in scored:
+        tk = _toks(c["title"])
+        if any(len(tk & o) / max(1, len(tk | o)) > 0.5 for o in seen): continue
+        seen.append(tk)
+        body = c["summary"] if len(c["summary"]) > 40 else c["title"]
+        cut = body[:300]
+        script = c["title"].rstrip("।.") + "। " + (cut[:cut.rfind("।") + 1] if "।" in cut else cut.rsplit(" ", 1)[0] + "।")
+        res.append({**c, "headline": short_headline(c["title"]), "script": script, "image_prompt": c["title"]})
+        if len(res) >= MAX_STORIES: break
+    return res
+
 def pick_stories(client, cands):
     items = [{"id": i, "title": c["title"], "summary": c["summary"]} for i, c in enumerate(cands)]
     prompt = f"""You are the editor of a Nepali TV news bulletin. From the candidate items below choose the {MAX_STORIES} most famous / most talked-about / most important stories (stories covered by both sites or of big public interest rank higher) (fewer only if not enough qualify).
@@ -119,7 +158,7 @@ Return ONLY a JSON array.
 Candidates:
 {json.dumps(items, ensure_ascii=False)}"""
     r, err = None, None
-    for m in [MODEL] + [x for x in env("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash-lite,gemini-2.5-flash").split(",") if x]:
+    for m in [MODEL] + [x for x in env("GEMINI_FALLBACK_MODELS", "").split(",") if x]:
         try:
             r = client.models.generate_content(model=m, contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3))
@@ -127,7 +166,8 @@ Candidates:
         except Exception as ex:
             err = ex; print(f"selection model {m} failed:", str(ex)[:200])
     if r is None:
-        raise err
+        print("Gemini selection unavailable -> free keyword selection:", str(err)[:120])
+        return heuristic_pick(cands)
     data = json.loads(r.text)
     if isinstance(data, dict):
         data = next(iter(data.values()))
