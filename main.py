@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Hamrai Khabar - Nepali news video bot (3 videos/day -> Facebook + YouTube)"""
-import os, re, io, json, time, glob, wave, subprocess, sys
+import os, re, io, json, time, glob, wave, subprocess, sys, shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import feedparser, requests
@@ -106,12 +106,16 @@ KW = {
  "sports": "क्रिकेट फुटबल खेलकुद गोल विकेट पदक खेलाडी प्रतियोगिता टुर्नामेन्ट च्याम्पियन रन".split(),
 }
 
+EXCLUDE = "रहस्य एलियन यूएफओ राशिफल मनोरञ्जन फिल्म गीत रेसिपी फेसन अन्तर्वार्ता विद्यार्थी स्वास्थ्य सौन्दर्य यात्रा पर्यटन कला साहित्य".split()
+
 def _toks(t):
     return {w for w in re.findall(r"[\u0900-\u097F\w]+", t) if len(w) > 2}
 
-def short_headline(t, n=34):
+def short_headline(t, n=36):
     t = re.sub(r"\s+", " ", t).strip()
     if len(t) <= n: return t
+    for part in re.split(r"\s*[,:;–—|]\s*", t):
+        if 10 <= len(part) <= n: return part
     cut = t[:n].rsplit(" ", 1)[0]
     return cut or t[:n]
 
@@ -120,6 +124,7 @@ def heuristic_pick(cands):
     scored = []
     for c in cands:
         text = c["title"] + " " + c["summary"]
+        if any(w in c["title"] for w in EXCLUDE): continue
         cat = next((k for k, ws in KW.items() if any(w in text for w in ws)), None)
         if not cat: continue
         tk = _toks(c["title"])
@@ -312,7 +317,7 @@ def tts_gemini(client, text, out_wav):
             return
         except Exception as ex:
             last = ex; print("tts retry:", str(ex)[:200])
-            if "PerDay" in str(ex): raise
+            if "PerDay" in str(ex) or "not found" in str(ex).lower() or "NOT_FOUND" in str(ex): raise
             time.sleep(6 * (a + 1))
     raise last
 
@@ -412,12 +417,17 @@ def build_video(clips):
     if not music.exists():
         c = [m for m in glob.glob(str(BASE / "*.mp3")) if "whoosh" not in m.lower()]
         music = Path(c[0]) if c else None
+    mixed = False
     if music:
-        sh(["ffmpeg", "-y", "-i", str(joined), "-stream_loop", "-1", "-i", str(music), "-filter_complex",
-            f"[1:a]volume={MUSIC_VOL}[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
-            "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest", str(final)])
-    else:
-        joined.rename(final)
+        try:
+            sh(["ffmpeg", "-y", "-i", str(joined), "-stream_loop", "-1", "-i", str(music), "-filter_complex",
+                f"[1:a]volume={MUSIC_VOL}[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+                "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest", str(final)])
+            mixed = True
+        except Exception as ex:
+            print("MUSIC FILE BAD -> video bina music ko:", music.name, music.stat().st_size, "bytes;", str(ex)[-200:])
+    if not mixed:
+        shutil.copy(joined, final)
     return final
 
 # ---------------------------------------------------------------- upload
@@ -451,7 +461,7 @@ def upload_youtube(path, title, desc):
 
 # ---------------------------------------------------------------- main
 def main():
-    client = genai.Client(api_key=env("GEMINI_API_KEY"))
+    client = genai.Client(api_key=env("GEMINI_API_KEY"), http_options=types.HttpOptions(api_version="v1beta"))
     state = load_state()
     cands = fetch_candidates(state["links"])
     print(f"slot={SLOT} age={MAX_AGE}h max={MAX_STORIES} candidates={len(cands)}")
