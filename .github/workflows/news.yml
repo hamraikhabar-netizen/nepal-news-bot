@@ -44,7 +44,7 @@ jobs:
           MAX_STORIES: ${{ vars.MAX_STORIES }}
           MUSIC_VOLUME: ${{ vars.MUSIC_VOLUME }}
           UPLOAD_PRIVACY: ${{ vars.UPLOAD_PRIVACY }}
-        run: python main.py
+        run: python -u main.py
       - name: Save posted list
         if: success()
         run: |
