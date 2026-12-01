@@ -292,15 +292,32 @@ def tts_edge(text, out_wav):
             last = ex; time.sleep(3 * (a + 1))
     raise last or RuntimeError("edge tts empty")
 
-def tts(client, text, out_wav):
-    """Free Microsoft Edge Nepali voice first; Gemini TTS only as fallback."""
-    try:
-        tts_edge(text, out_wav); return
-    except Exception as ex:
-        print("edge tts failed:", str(ex)[:200])
+def tts_gemini_fast(client, text, out_wav):
     raw = Path(str(out_wav) + ".g.wav")
     tts_gemini(client, text, raw)
     sh(["ffmpeg", "-y", "-i", str(raw), "-af", f"atempo={SPEED}", "-ar", "44100", "-ac", "1", str(out_wav)])
+
+def make_all_audio(client, stories):
+    """Gemini voice jaha samma chalchha tyahi samma; limit sakiye pachhi baki samachar Sagar (edge) voice ma."""
+    paths, gemini_ok = [], env("TTS_ENGINE", "gemini") != "edge"
+    g = e = 0
+    for k, s in enumerate(stories):
+        out = WORK / f"raw{k}.wav"
+        done = False
+        if gemini_ok:
+            try:
+                tts_gemini_fast(client, s["script"], out); done = True; g += 1
+            except Exception as ex:
+                gemini_ok = False
+                print(f"gemini voice stopped at story {k}, rest -> Sagar:", str(ex)[:200])
+        if not done:
+            try:
+                tts_edge(s["script"], out); done = True; e += 1
+            except Exception as ex:
+                print(f"edge voice failed on story {k}:", str(ex)[:200])
+        paths.append(out if done else None)
+    print(f"voices: gemini={g} sagar={e}")
+    return paths
 
 def duration(p):
     return float(sh(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)]).strip())
@@ -403,10 +420,12 @@ def main():
     print("picked", len(stories))
     clips, used, chapters, t = [], [], [], 0.0
     prev_last = None
-    for s in stories:
+    audio = make_all_audio(client, stories)
+    for k, s in enumerate(stories):
         i = len(used)
         try:
-            raw = WORK / f"raw{i}.wav"; tts(client, s["script"], raw)
+            raw = audio[k]
+            if raw is None: continue
             bg = get_bg(client, s)
             clip, dur = make_clip(i, bg, s["headline"], raw)
             first = edge_frame(clip, False)
