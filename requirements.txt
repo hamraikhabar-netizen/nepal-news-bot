@@ -1,11 +1,6 @@
 feedparser
 requests
-beautifulsoup4
-Pillow>=10
-numpy
+Pillow
 google-genai
 google-api-python-client
 google-auth
-google-auth-oauthlib
-nepali-datetime
-edge-tts
