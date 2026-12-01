@@ -1,6 +1,6 @@
 import os, shutil
 from datetime import datetime, timezone, timedelta
-import news, ai, render, youtube
+import nb_news as news, ai, render, youtube, nb_facebook
 
 NPT = timezone(timedelta(hours=5, minutes=45))
 TARGET, MINIMUM = 10, 4
@@ -146,11 +146,28 @@ def main():
     title = f"आजका मुख्य {render.nd(total)} समाचार | {edition} समाचार | {date_str}"
     open(f"{OUT}/description.txt", "w").write(title + "\n\n" + desc)
 
+    errors = []
     if os.getenv("YT_REFRESH_TOKEN"):
-        youtube.upload(video, f"{OUT}/thumb.jpg", title, desc,
-                       ["Nepal news", "नेपाली समाचार", "आजका समाचार", "Nepali news", "समाचार"])
+        try:
+            youtube.upload(video, f"{OUT}/thumb.jpg", title, desc,
+                           ["Nepal news", "नेपाली समाचार", "आजका समाचार", "Nepali news", "समाचार"])
+        except Exception as ex:
+            print("YouTube upload failed:", ex)
+            errors.append("youtube")
     else:
-        print("YT secrets missing -> video saved in out/ only.")
+        print("YT secrets missing -> YouTube skipped.")
+
+    if os.getenv("FB_PAGE_ID") and os.getenv("FB_PAGE_TOKEN"):
+        try:
+            print("Facebook video id:", nb_facebook.upload(video, f"{OUT}/thumb.jpg", title, desc))
+        except Exception as ex:
+            print("Facebook upload failed:", ex)
+            errors.append("facebook")
+    else:
+        print("FB secrets missing -> Facebook skipped.")
+
+    if errors:
+        raise SystemExit("Upload failed for: " + ", ".join(errors))
 
 
 if __name__ == "__main__":
