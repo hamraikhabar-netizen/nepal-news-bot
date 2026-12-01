@@ -47,7 +47,7 @@ EDGE_RATE = env("EDGE_RATE", "+15%")
 USE_GEMINI_IMAGE = env("USE_GEMINI_IMAGE", "0") == "1"
 
 def sh(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
         raise RuntimeError(f"cmd failed: {' '.join(map(str, cmd))[:200]}\n{r.stderr[-800:]}")
     return r.stdout
@@ -218,7 +218,7 @@ def ai_image(client, prompt):
         print("gemini image fail:", str(ex)[:150])
     try:
         from urllib.parse import quote
-        r = requests.get(f"https://image.pollinations.ai/prompt/{quote(full)}?width=1280&height=720&nologo=true", timeout=90)
+        r = requests.get(f"https://image.pollinations.ai/prompt/{quote(full)}?width=1280&height=720&nologo=true", timeout=45)
         return Image.open(io.BytesIO(r.content)).convert("RGB")
     except Exception as ex:
         print("pollinations fail:", str(ex)[:150])
@@ -349,6 +349,7 @@ def make_all_audio(client, stories):
     for k, s in enumerate(stories):
         out = WORK / f"raw{k}.wav"
         done = False
+        print(f"voice {k}...", flush=True)
         if gemini_ok:
             try:
                 tts_gemini_fast(client, s["script"], out); done = True; g += 1
@@ -436,7 +437,7 @@ def upload_facebook(path, title, desc):
     if not (pid and tok): print("FB skipped"); return False
     with open(path, "rb") as f:
         r = requests.post(f"https://graph-video.facebook.com/v21.0/{pid}/videos",
-            data={"access_token": tok, "title": title, "description": desc}, files={"source": f}, timeout=3600)
+            data={"access_token": tok, "title": title, "description": desc}, files={"source": f}, timeout=(30, 1500))
     print("FB:", r.status_code, r.text[:300])
     return r.ok
 
@@ -461,7 +462,7 @@ def upload_youtube(path, title, desc):
 
 # ---------------------------------------------------------------- main
 def main():
-    client = genai.Client(api_key=env("GEMINI_API_KEY"), http_options=types.HttpOptions(api_version="v1beta"))
+    client = genai.Client(api_key=env("GEMINI_API_KEY"), http_options=types.HttpOptions(api_version="v1beta", timeout=90000))
     state = load_state()
     cands = fetch_candidates(state["links"])
     print(f"slot={SLOT} age={MAX_AGE}h max={MAX_STORIES} candidates={len(cands)}")
@@ -470,13 +471,17 @@ def main():
     print("picked", len(stories))
     clips, used, chapters, t = [], [], [], 0.0
     prev_last = None
+    print("making voices...", flush=True)
     audio = make_all_audio(client, stories)
+    print("voices done, rendering clips...", flush=True)
     for k, s in enumerate(stories):
         i = len(used)
         try:
             raw = audio[k]
             if raw is None: continue
+            print(f"story {k}: photo", flush=True)
             bg = get_bg(client, s)
+            print(f"story {k}: clip", flush=True)
             clip, dur = make_clip(i, bg, s["headline"], raw)
             first = edge_frame(clip, False)
             if prev_last is not None:
@@ -488,7 +493,9 @@ def main():
         except Exception as ex:
             print("story fail:", s["headline"], str(ex)[:300])
     if len(used) < 3: sys.exit("too few stories rendered")
+    print("joining video...", flush=True)
     final = build_video(clips)
+    print("uploading...", flush=True)
     today = datetime.now(NPT).strftime("%Y-%m-%d")
     title = f"हाम्रो खबर | {SLOT_NE} मुख्य समाचार | {today}"
     desc = title + "\n\n" + "\n".join(chapters) + "\n\n#नेपालीसमाचार #HamraiKhabar #Nepal"
