@@ -27,7 +27,7 @@ VOICE = env("TTS_VOICE", "ne-NP-SagarNeural")   # female: ne-NP-HemkalaNeural
 VOICE_RATE = env("TTS_RATE", "+25%")
 MUSIC_VOL = float(env("MUSIC_VOLUME", "0.045"))
 WHOOSH_VOL = float(env("WHOOSH_VOLUME", "0.5"))
-TRANSITIONS = ["smoothleft", "circleopen", "slideleft", "diagtl", "wipeleft", "horzopen", "smoothright", "radial"]
+TRANSITIONS = ["fade", "circleopen", "radial", "zoomin", "dissolve", "fadeblack"]  # photo never slides
 TRANS_SEC = 0.8
 IMG_CROP = float(env("IMG_CROP", "0.05"))
 GEMINI_KEY = env("GEMINI_API_KEY")
@@ -201,19 +201,40 @@ def pick_stories(items, now_utc):
 
 
 # ------------------------------------------------------------------ text (Gemini optional)
-PLACE_RE = re.compile(r"^\s*[\u0900-\u097F]{3,15}(?:\s*,\s*[\u0900-\u097F]+\s*[\u0966-\u096F\d]*\s*(?:गते)?)?\s*(?:।|–|—|:|-)\s*")
+MONTHS = ("बैशाख|वैशाख|जेठ|असार|असाढ|साउन|श्रावण|भदौ|भाद्र|असोज|आश्विन|कात्तिक|कार्तिक|मंसिर|मङ्सिर|मंसीर|"
+          "पुस|पुष|पौष|माघ|फागुन|फाल्गुन|चैत्र|चैत")
+CITIES = ("काठमाडौं|काठमाण्डौं|ललितपुर|भक्तपुर|चितवन|भरतपुर|पोखरा|विराटनगर|बिराटनगर|वीरगञ्ज|बीरगञ्ज|बुटवल|धनगढी|"
+          "नेपालगञ्ज|जनकपुर|जनकपुरधाम|हेटौँडा|हेटौंडा|इटहरी|धरान|दमक|भैरहवा|बनेपा|धुलिखेल|सुर्खेत|वीरेन्द्रनगर|"
+          "महेन्द्रनगर|दोलखा|नुवाकोट|धादिङ|गोरखा|तनहुँ|कास्की|मोरङ|सुनसरी|झापा|रुपन्देही|बाँके|कैलाली|सिन्धुपाल्चोक")
+PLACE = r"[\u0900-\u097F]{2,20}(?:\s[\u0900-\u097F]{2,20})?"
+DATE = rf"(?:\d{{1,2}}\s*(?:{MONTHS})(?:\s*गते)?|(?:{MONTHS})\s*\d{{1,2}}(?:\s*गते)?)"
+SEP = r"[।–—:\-|,]"
+DATELINE_PATTERNS = [
+    re.compile(rf"^\s*[\(\[]?\s*{PLACE}\s*[,\(]\s*{DATE}\s*[\)\]]?\s*(?:{SEP}\s*)*"),     # काठमाडौं, १६ मंसिर –
+    re.compile(rf"^\s*[\(\[]?\s*{DATE}\s*[\)\]]?\s*(?:{SEP}\s*)+"),                        # १६ मंसिर –
+    re.compile(rf"^\s*(?:{CITIES})(?:बाट)?\s*(?:{SEP}\s*)+"),                                 # काठमाडौं, / काठमाडौं ।
+    re.compile(rf"^\s*{PLACE}\s*[।–—]\s*"),                                                    # कुनै ठाउँ –
+]
 
 
 def strip_dateline(t):
-    """Remove leading 'काठमाडौं,' / 'काठमाडौं, मंसिर १७ –' datelines so the anchor never reads them."""
+    """Remove leading place/date ('काठमाडौं', '१६ मंसिर', 'काठमाडौं, १६ मंसिर –') so the anchor never reads it."""
     t = clean(t)
-    t2 = PLACE_RE.sub("", t, count=1)
-    return t2 if len(t2) > 20 else t
+    for _ in range(3):
+        before = t
+        for p in DATELINE_PATTERNS:
+            t2 = p.sub("", t, count=1)
+            if t2 != t and len(t2) > 12:
+                t = t2
+                break
+        if t == before:
+            break
+    return t
 
 
 def short_headline(t, limit=60):
     """Fallback (no Gemini): keep headline complete. Use first full clause only if title is too long."""
-    t = clean(t)
+    t = strip_dateline(t)
     if len(t) <= limit:
         return t
     for p in re.split(r"[,:–—|]", t):
@@ -235,8 +256,9 @@ def write_scripts(stories):
         prompt = (
             "तिमी नेपाली टेलिभिजनका समाचार वाचक हौ। तलका समाचारहरूको लागि प्रत्येकको 'headline' र 'script' लेख।\n"
             "नियम: शुद्ध औपचारिक नेपाली। "
-            "headline: एक लाइनमा अट्ने ४०-५० अक्षरको पूर्ण वाक्यांश, क्रियापद/निष्कर्षसहित, पढ्दा आफैँ पूरा अर्थ बुझिने; "
-            "बीचमै कटेको वा अधुरो नहोस्, '...' नलेख। "
+            "headline: एक लाइनमा अट्ने ३०-४२ अक्षरको छोटो तर पूर्ण शीर्षक; कसले/के भयो/मुख्य तथ्य (सङ्ख्या वा नाम) सबै समेटेको होस्, "
+            "ताकि शीर्षक पढेर मात्र पूरा समाचार बुझियोस्। उदाहरण: 'बस दुर्घटनामा ५ जनाको मृत्यु, १२ घाइते'। "
+            "बीचमै कटेको वा अधुरो नहोस्, '...' नलेख। मिति वा ठाउँ (काठमाडौं आदि) नलेख। "
             "script: सिधै समाचारबाट सुरु गर; शीर्षक दोहोर्याउन हुँदैन; ठाउँ वा मिति (काठमाडौं, मंसिर १७ आदि) सुरुमा नलेख; "
             "३ वाक्य, ४०-५५ शब्द, तथ्य मात्र, नयाँ तथ्य नथप; फोटो/स्रोतको नाम नलेख। "
             "केवल JSON array फर्कार: [{\"headline\":\"..\",\"script\":\"..\"}, ...] उही क्रममा।\n\n"
@@ -256,7 +278,7 @@ def write_scripts(stories):
                     for s, a in zip(stories, arr):
                         fh, fs = fallback_text(s)
                         h = clean(a.get("headline", "")).rstrip("….")
-                        s["headline"] = h if 8 <= len(h) <= 62 else fh
+                        s["headline"] = strip_dateline(h) if 12 <= len(h) <= 52 else fh
                         s["script"] = strip_dateline(a.get("script", "")) if a.get("script") else fs
                     log("gemini ok")
                     return
@@ -596,7 +618,7 @@ def main():
         bar_png = f"{WORK}/bar_{i}.png"
         bar_image(s["headline"], fontpath).save(bar_png)
         mp3 = f"{WORK}/n_{i}.mp3"
-        tts(s["script"], mp3)  # anchor starts the news directly: no headline, date or place read out
+        tts(strip_dateline(s["script"]), mp3)  # news starts directly: no headline, date or place read out
         nl = duration(mp3)
         last = i == len(stories) - 1
         d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
