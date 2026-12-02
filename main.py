@@ -203,37 +203,62 @@ def pick_stories(items, now_utc):
 # ------------------------------------------------------------------ text (Gemini optional)
 MONTHS = ("बैशाख|वैशाख|जेठ|असार|असाढ|साउन|श्रावण|भदौ|भाद्र|असोज|आश्विन|कात्तिक|कार्तिक|मंसिर|मङ्सिर|मंसीर|"
           "पुस|पुष|पौष|माघ|फागुन|फाल्गुन|चैत्र|चैत")
-CITIES = ("काठमाडौं|काठमाण्डौं|ललितपुर|भक्तपुर|चितवन|भरतपुर|पोखरा|विराटनगर|बिराटनगर|वीरगञ्ज|बीरगञ्ज|बुटवल|धनगढी|"
-          "नेपालगञ्ज|जनकपुर|जनकपुरधाम|हेटौँडा|हेटौंडा|इटहरी|धरान|दमक|भैरहवा|बनेपा|धुलिखेल|सुर्खेत|वीरेन्द्रनगर|"
-          "महेन्द्रनगर|दोलखा|नुवाकोट|धादिङ|गोरखा|तनहुँ|कास्की|मोरङ|सुनसरी|झापा|रुपन्देही|बाँके|कैलाली|सिन्धुपाल्चोक")
+PLACES = ("काठमाडौं|काठमाण्डौं|पोखरा|विराटनगर|बिराटनगर|वीरगञ्ज|वीरगंज|बीरगञ्ज|बीरगंज|बुटवल|भैरहवा|नेपालगञ्ज|धनगढी|"
+          "महेन्द्रनगर|जनकपुरधाम|जनकपुर|हेटौँडा|हेटौंडा|भरतपुर|धरान|इटहरी|दमक|बिर्तामोड|तुलसीपुर|घोराही|"
+          "वीरेन्द्रनगर|बनेपा|धुलिखेल|ताप्लेजुङ|पाँचथर|इलाम|झापा|मोरङ|सुनसरी|धनकुटा|तेह्रथुम|भोजपुर|खोटाङ|सोलुखुम्बु|"
+          "ओखलढुंगा|उदयपुर|सप्तरी|सिराहा|धनुषा|महोत्तरी|सर्लाही|रौतहट|बारा|पर्सा|सिन्धुली|रामेछाप|दोलखा|"
+          "सिन्धुपाल्चोक|काभ्रेपलाञ्चोक|ललितपुर|भक्तपुर|नुवाकोट|रसुवा|धादिङ|मकवानपुर|चितवन|गोरखा|लमजुङ|तनहुँ|कास्की|"
+          "मनाङ|मुस्ताङ|म्याग्दी|पर्वत|बागलुङ|गुल्मी|पाल्पा|नवलपरासी|रुपन्देही|कपिलवस्तु|अर्घाखाँची|प्युठान|रोल्पा|"
+          "रुकुम|सल्यान|दाङ|बाँके|बर्दिया|सुर्खेत|दैलेख|जाजरकोट|डोल्पा|जुम्ला|कालिकोट|मुगु|हुम्ला|बाजुरा|बझाङ|अछाम|"
+          "डोटी|कैलाली|कञ्चनपुर|डडेल्धुरा|बैतडी|दार्चुला|सेतोपाटी|अनलाइनखबर|रासस|हिमालखबर")
 PLACE = r"[\u0900-\u097F]{2,20}(?:\s[\u0900-\u097F]{2,20})?"
 DATE = rf"(?:\d{{1,2}}\s*(?:{MONTHS})(?:\s*गते)?|(?:{MONTHS})\s*\d{{1,2}}(?:\s*गते)?)"
 SEP = r"[।–—:\-|,]"
-DATELINE_PATTERNS = [
-    re.compile(rf"^\s*[\(\[]?\s*{PLACE}\s*[,\(]\s*{DATE}\s*[\)\]]?\s*(?:{SEP}\s*)*"),     # काठमाडौं, १६ मंसिर –
-    re.compile(rf"^\s*[\(\[]?\s*{DATE}\s*[\)\]]?\s*(?:{SEP}\s*)+"),                        # १६ मंसिर –
-    re.compile(rf"^\s*(?:{CITIES})(?:बाट)?\s*(?:{SEP}\s*)+"),                                 # काठमाडौं, / काठमाडौं ।
-    re.compile(rf"^\s*{PLACE}\s*[।–—]\s*"),                                                    # कुनै ठाउँ –
-]
+_PLACE_RE = re.compile(rf"^\s*(?:{PLACES})(?:बाट)?\s*(?:{SEP}\s*)+")
+_PLACE_AGENCY_RE = re.compile(rf"^\s*(?:{PLACES})\s*\([^()]{{2,25}}\)\s*(?:{SEP}\s*)*")
+_DATE_RE = re.compile(rf"^\s*[\(\[]?\s*{DATE}\s*(?:[\)\]]\s*)?(?:{SEP}\s*)+")
+_PAREN_RE = re.compile(rf"^\s*\([^()]{{2,25}}\)\s*(?:{SEP}\s*)*")
+_SEP_RE = re.compile(rf"^\s*(?:{SEP}\s*)+")
+_HEAD_RE = re.compile(r"^\s*([^।–—:]{3,50}?)\s*[।–—:]\s*(.+)$", re.S)
 
 
 def strip_dateline(t):
-    """Remove leading place/date ('काठमाडौं', '१६ मंसिर', 'काठमाडौं, १६ मंसिर –') so the anchor never reads it."""
+    """Drop leading place / date / agency ('वीरगञ्ज, १६ मंसिर –', '(रासस)') so the news starts at the real news."""
     t = clean(t)
     for _ in range(3):
         before = t
-        for p in DATELINE_PATTERNS:
-            t2 = p.sub("", t, count=1)
+        for rx in (_PLACE_AGENCY_RE, _PLACE_RE, _DATE_RE, _PAREN_RE, _SEP_RE):
+            t2 = rx.sub("", t, count=1)
             if t2 != t and len(t2) > 12:
                 t = t2
-                break
         if t == before:
             break
-    return t
+    m = _HEAD_RE.match(t)
+    if m and (re.search(MONTHS, m.group(1)) or "(" in m.group(1)) and len(m.group(2)) > 12:
+        t = m.group(2)
+    return t.strip()
 
 
-def short_headline(t, limit=60):
-    """Fallback (no Gemini): keep headline complete. Use first full clause only if title is too long."""
+def complete_text(text, max_words=42, max_sent=3):
+    """Only whole sentences, no cut-off ending. Roughly 30-42 words."""
+    text = strip_dateline(text)
+    sents = [x.strip() for x in re.split(r"(?<=[।?!])\s+", text) if x.strip()]
+    sents = [x for x in sents if "…" not in x and "..." not in x and "[" not in x]
+    out, words = [], 0
+    for sn in sents:
+        n = len(sn.split())
+        if out and (words + n > max_words or len(out) >= max_sent):
+            break
+        out.append(sn)
+        words += n
+    res = " ".join(out) if out else " ".join(text.split()[:max_words])
+    if res and res[-1] not in "।?!":
+        res += "।"
+    return res
+
+
+def short_headline(t, limit=48):
+    """Fallback (no Gemini): keep headline complete; use first full clause only if title is too long."""
     t = strip_dateline(t)
     if len(t) <= limit:
         return t
@@ -245,10 +270,24 @@ def short_headline(t, limit=60):
 
 
 def fallback_text(it):
-    summ = strip_dateline(it["summary"])
-    sents = [x for x in re.split(r"(?<=[।?!])\s+", summ) if x]
-    body = " ".join(sents[:3]) or clean(it["title"])
-    return short_headline(it["title"]), " ".join(body.split()[:55])
+    return short_headline(it["title"]), complete_text(it["summary"] or it["title"])
+
+
+def article_text(link):
+    """First paragraphs of the article page (RSS summaries are often cut off)."""
+    try:
+        r = requests.get(link, headers=UA, timeout=30)
+        page = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", r.text)
+        paras = []
+        for p in re.findall(r"(?is)<p[^>]*>(.*?)</p>", page):
+            p = clean(p)
+            if len(p) >= 50 and not re.search(r"फलो|सेयर|ट्विटर|फेसबुक|कमेन्ट|प्रतिक्रिया|सब्सक्राइब|पढ्नुहोस्|Copyright", p):
+                paras.append(p)
+            if len(paras) >= 4:
+                break
+        return " ".join(paras)[:1200]
+    except Exception:
+        return ""
 
 
 def write_scripts(stories):
@@ -258,13 +297,15 @@ def write_scripts(stories):
             "नियम: शुद्ध औपचारिक नेपाली। "
             "headline: एक लाइनमा अट्ने ३०-४२ अक्षरको छोटो तर पूर्ण शीर्षक; कसले/के भयो/मुख्य तथ्य (सङ्ख्या वा नाम) सबै समेटेको होस्, "
             "ताकि शीर्षक पढेर मात्र पूरा समाचार बुझियोस्। उदाहरण: 'बस दुर्घटनामा ५ जनाको मृत्यु, १२ घाइते'। "
-            "बीचमै कटेको वा अधुरो नहोस्, '...' नलेख। मिति वा ठाउँ (काठमाडौं आदि) नलेख। "
-            "script: सिधै समाचारबाट सुरु गर; शीर्षक दोहोर्याउन हुँदैन; ठाउँ वा मिति (काठमाडौं, मंसिर १७ आदि) सुरुमा नलेख; "
-            "३ वाक्य, ४०-५५ शब्द, तथ्य मात्र, नयाँ तथ्य नथप; फोटो/स्रोतको नाम नलेख। "
+            "बीचमै कटेको वा अधुरो नहोस्, '...' नलेख। मिति, ठाउँ वा समाचार एजेन्सी नलेख। "
+            "script: २-३ पूर्ण वाक्य, जम्मा ३०-४२ शब्द; प्रत्येक वाक्य '।' ले टुङ्गिनुपर्छ, कुनै वाक्य अधुरो नहोस्। "
+            "समाचारको मुख्य कुराबाट सिधै सुरु गर: कसले के गर्‍यो, कहाँ, कति (सङ्ख्या), किन। "
+            "सुरुमा ठाउँ (काठमाडौं, वीरगञ्ज आदि), मिति (१६ मंसिर आदि), (रासस) वा स्रोतको नाम कदापि नलेख। "
+            "शीर्षक दोहोर्याउन हुँदैन; नयाँ तथ्य नथप। "
             "केवल JSON array फर्कार: [{\"headline\":\"..\",\"script\":\"..\"}, ...] उही क्रममा।\n\n"
         )
         for i, s in enumerate(stories, 1):
-            prompt += f"{i}. शीर्षक: {s['title']}\n   विवरण: {s['summary'][:600]}\n"
+            prompt += f"{i}. शीर्षक: {s['title']}\n   विवरण: {s['summary'][:900]}\n"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
         body = {"contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
@@ -277,9 +318,10 @@ def write_scripts(stories):
                 if len(arr) == len(stories):
                     for s, a in zip(stories, arr):
                         fh, fs = fallback_text(s)
-                        h = clean(a.get("headline", "")).rstrip("….")
-                        s["headline"] = strip_dateline(h) if 12 <= len(h) <= 52 else fh
-                        s["script"] = strip_dateline(a.get("script", "")) if a.get("script") else fs
+                        h = strip_dateline(clean(a.get("headline", "")).rstrip("….")).rstrip("….")
+                        s["headline"] = h if 12 <= len(h) <= 52 else fh
+                        sc = complete_text(a.get("script", ""), max_words=48) if a.get("script") else ""
+                        s["script"] = sc if len(sc.split()) >= 12 else fs
                     log("gemini ok")
                     return
                 log("gemini wrong count, retry")
@@ -327,7 +369,12 @@ def logo_overlay(logo, width=380):
     return canvas
 
 
-def fit_text(draw, text, fontpath, max_w, start=52, minimum=28):
+BAR = dict(x0=130, x1=1790, y0=925, y1=1050, panel=290)
+CHEV_FRAMES = 24
+PALETTE = [(226, 28, 36), (247, 148, 29), (255, 212, 0)]
+
+
+def fit_text(draw, text, fontpath, max_w, start=70, minimum=38):
     size = start
     while size >= minimum:
         f = ImageFont.truetype(fontpath, size)
@@ -341,8 +388,9 @@ def fit_text(draw, text, fontpath, max_w, start=52, minimum=28):
 
 
 def bar_image(headline, fontpath):
+    """Big red headline bar + white panel (chevrons are animated separately)."""
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    x0, x1, y0, y1 = 267, 1622, 962, 1052
+    x0, x1, y0, y1, pw = BAR["x0"], BAR["x1"], BAR["y0"], BAR["y1"], BAR["panel"]
     bh = y1 - y0
     grad = Image.new("RGBA", (x1 - x0, bh))
     gd = ImageDraw.Draw(grad)
@@ -351,18 +399,37 @@ def bar_image(headline, fontpath):
         gd.line([(x, 0), (x, bh)], fill=(int(120 + 115 * min(1, t * 1.6)), int(5 + 10 * t), int(15 + 15 * t), 255))
     img.paste(grad, (x0, y0))
     d = ImageDraw.Draw(img)
-    d.polygon([(x0, y0), (x0 + 236, y0), (x0 + 196, y1), (x0, y1)], fill=(244, 240, 236, 255))
-    for i, c in enumerate([(226, 28, 36), (247, 148, 29), (255, 212, 0)]):
-        ox = x0 + 28 + i * 44
-        d.polygon([(ox, y0 + 22), (ox + 24, y0 + 22), (ox + 48, y0 + bh // 2), (ox + 24, y1 - 22),
-                   (ox, y1 - 22), (ox + 24, y0 + bh // 2)], fill=c + (255,))
-    tx0, tx1 = x0 + 256, x1 - 20
-    f, text = fit_text(d, headline, fontpath, tx1 - tx0 - 20)
+    d.rectangle([x0, y0, x1, y0 + 4], fill=(255, 255, 255, 90))  # thin highlight
+    d.polygon([(x0, y0), (x0 + pw, y0), (x0 + pw - 50, y1), (x0, y1)], fill=(244, 240, 236, 255))
+    tx0, tx1 = x0 + pw + 25, x1 - 25
+    f, text = fit_text(d, headline, fontpath, tx1 - tx0 - 10)
     tw = d.textlength(text, font=f)
     tx, ty = tx0 + (tx1 - tx0 - tw) / 2, y0 + bh / 2
-    d.text((tx + 2, ty + 3), text, font=f, fill=(0, 0, 0, 120), anchor="lm")
+    d.text((tx + 3, ty + 4), text, font=f, fill=(0, 0, 0, 130), anchor="lm")
     d.text((tx, ty), text, font=f, fill=(255, 255, 255, 255), anchor="lm")
     return img
+
+
+def _mix(c1, c2, f):
+    return tuple(int(c1[i] + (c2[i] - c1[i]) * f) for i in range(3))
+
+
+def make_chevron_frames():
+    """Looping animation of the 3 arrows: colours flow red -> orange -> yellow."""
+    x0, y0, y1 = BAR["x0"], BAR["y0"], BAR["y1"]
+    ymid = (y0 + y1) // 2
+    for fr in range(CHEV_FRAMES):
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        for i in range(3):
+            u = i * 0.75 + fr / CHEV_FRAMES * 3
+            k = int(u) % 3
+            col = _mix(PALETTE[k], PALETTE[(k + 1) % 3], u - int(u))
+            ox = x0 + 44 + i * 66
+            t, dep = 36, 36
+            d.polygon([(ox, y0 + 28), (ox + t, y0 + 28), (ox + t + dep, ymid), (ox + t, y1 - 28),
+                       (ox, y1 - 28), (ox + dep, ymid)], fill=col + (255,))
+        img.save(f"{WORK}/chev_{fr:02d}.png")
 
 
 def sweep_image():
@@ -475,13 +542,16 @@ def render_segment(i, base, bar_png, logo_png, dur):
     frames = int(dur * FPS)
     zin = 0.09 / frames
     z = f"min(1+{zin:.7f}*on,1.09)" if i % 2 == 0 else f"max(1.09-{zin:.7f}*on,1)"
+    slide = "-W*pow(1-min(t/0.45,1),2)"
     fc = (
         f"[0:v]scale=2880:-1,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}[bg];"
-        f"[bg][1:v]overlay=x='-W*pow(1-min(t/0.45,1),2)':y=0:format=auto[b];"
-        f"[b][2:v]overlay=0:0:format=auto,format=yuv420p[v]"
+        f"[bg][1:v]overlay=x='{slide}':y=0:format=auto[b1];"
+        f"[b1][2:v]overlay=x='{slide}':y=0:format=auto[b2];"
+        f"[b2][3:v]overlay=0:0:format=auto,format=yuv420p[v]"
     )
     run(["ffmpeg", "-y", "-i", base,
          "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", bar_png,
+         "-loop", "1", "-framerate", str(FPS), "-i", f"{WORK}/chev_%02d.png",
          "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", logo_png,
          "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}", "-r", str(FPS),
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", out])
@@ -597,7 +667,12 @@ def main():
     if len(stories) < 3:
         log("Too few stories found - stopping (nothing posted).")
         sys.exit(0)
+    for st in stories:  # fuller text than RSS summary, so the news is complete
+        full = article_text(st["link"]) if st.get("link") else ""
+        if len(full) > len(st["summary"]):
+            st["summary"] = full
     write_scripts(stories)
+    make_chevron_frames()
 
     fontpath = find_font("ExtraBold")
     logo = load_logo()
@@ -618,7 +693,7 @@ def main():
         bar_png = f"{WORK}/bar_{i}.png"
         bar_image(s["headline"], fontpath).save(bar_png)
         mp3 = f"{WORK}/n_{i}.mp3"
-        tts(strip_dateline(s["script"]), mp3)  # news starts directly: no headline, date or place read out
+        tts(complete_text(s["script"], max_words=60), mp3)  # starts at the real news; no place/date read out
         nl = duration(mp3)
         last = i == len(stories) - 1
         d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
