@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hamro Chitwan - automatic news video bot
-Sources: Onlinekhabar + Setopati RSS | Topics: politics, accident, international, sports
+Sources: Onlinekhabar + Setopati RSS | Topics: politics, accident, international, sports (main news only)
 Output: 1920x1080 video, posted (scheduled) to Facebook at 7 AM / 7 PM Nepal time.
 """
 import asyncio, glob, html, json, os, re, subprocess, sys, time
@@ -27,7 +27,7 @@ VOICE = env("TTS_VOICE", "ne-NP-SagarNeural")   # female: ne-NP-HemkalaNeural
 VOICE_RATE = env("TTS_RATE", "+25%")
 MUSIC_VOL = float(env("MUSIC_VOLUME", "0.045"))
 WHOOSH_VOL = float(env("WHOOSH_VOLUME", "0.5"))
-TRANSITIONS = ["fade", "circleopen", "radial", "zoomin", "dissolve", "fadeblack"]  # photo never slides
+TRANSITIONS = ["fade", "circleopen", "radial", "zoomin", "dissolve", "fadeblack"]  # photo never slides here
 TRANS_SEC = 0.8
 IMG_CROP = float(env("IMG_CROP", "0.05"))
 GEMINI_KEY = env("GEMINI_API_KEY")
@@ -132,22 +132,20 @@ def fetch_news(now_utc):
     return items
 
 
+FEATURE_RE = re.compile(r"कसरी|फोटो फिचर|तस्बिरमा|भिडियो|सुन्नुहोस्|हेर्नुहोस्|राशिफल|संस्मरण|अन्तर्वार्ता|सम्पादकीय|टिप्स|जान्नुहोस्|रोचक|कथा|उपाय")
+
+
 def classify(it):
+    """Only main news: politics, accident, international, sports. Features/lifestyle/opinion are dropped."""
+    if FEATURE_RE.search(it["title"]):
+        return None
     tagtxt = " ".join(it["tags"])
-    if any(s in tagtxt for s in SKIP_TAGS):
+    if any(sk in tagtxt for sk in SKIP_TAGS):
         return None
     for k, v in TAG_MAP.items():
         if k in tagtxt:
             return v
-    scores = {}
-    for cat, words in KW.items():
-        s = 0
-        for w in words:
-            if w in it["title"]:
-                s += 2
-            elif w in it["summary"][:300]:
-                s += 1
-        scores[cat] = s
+    scores = {cat: sum(2 for w in words if w in it["title"]) for cat, words in KW.items()}  # keyword must be in title
     best = max(scores.values())
     if best == 0:
         return None
@@ -295,7 +293,7 @@ def write_scripts(stories):
         prompt = (
             "तिमी नेपाली टेलिभिजनका समाचार वाचक हौ। तलका समाचारहरूको लागि प्रत्येकको 'headline' र 'script' लेख।\n"
             "नियम: शुद्ध औपचारिक नेपाली। "
-            "headline: एक लाइनमा अट्ने ३०-४२ अक्षरको छोटो तर पूर्ण शीर्षक; कसले/के भयो/मुख्य तथ्य (सङ्ख्या वा नाम) सबै समेटेको होस्, "
+            "headline: समाचारले के भन्न खोजेको हो त्यही मुख्य कुरा एक लाइनको छोटो समाचारजस्तो बनाऊ (३०-४२ अक्षर); कसले/के भयो/मुख्य तथ्य (सङ्ख्या वा नाम) सबै समेटेको होस्, "
             "ताकि शीर्षक पढेर मात्र पूरा समाचार बुझियोस्। उदाहरण: 'बस दुर्घटनामा ५ जनाको मृत्यु, १२ घाइते'। "
             "बीचमै कटेको वा अधुरो नहोस्, '...' नलेख। मिति, ठाउँ वा समाचार एजेन्सी नलेख। "
             "script: २-३ पूर्ण वाक्य, जम्मा ३०-४२ शब्द; प्रत्येक वाक्य '।' ले टुङ्गिनुपर्छ, कुनै वाक्य अधुरो नहोस्। "
@@ -466,14 +464,59 @@ def download_image(url):
         return None
 
 
-def og_image(link):
+IMG_BAD = re.compile(r"logo|icon|avatar|sprite|banner|advert|placeholder|favicon|\.svg|\.gif|gravatar|author|/ads?/", re.I)
+
+
+def article_images(link):
+    """og:image first, then other large-looking images inside the article page."""
+    from urllib.parse import urljoin
+    urls = []
     try:
         r = requests.get(link, headers=UA, timeout=30)
-        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', r.text) or \
-            re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image', r.text)
-        return html.unescape(m.group(1)) if m else None
+        page = r.text
+        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', page) or \
+            re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image', page)
+        if m:
+            urls.append(html.unescape(m.group(1)))
+        for u in re.findall(r'<img[^>]+(?:data-src|src)=["\']([^"\']+)', page):
+            u = urljoin(link, html.unescape(u))
+            if u.startswith("http") and not IMG_BAD.search(u):
+                urls.append(u)
     except Exception:
-        return None
+        pass
+    return urls[:10]
+
+
+def phash(im):
+    px = list(im.convert("L").resize((8, 8)).getdata())
+    avg = sum(px) / 64
+    return [p > avg for p in px]
+
+
+def collect_images(st, max_n=3):
+    """Up to 3 different photos of the same news (1 photo is fine)."""
+    cands = []
+    art = article_images(st["link"]) if st.get("link") else []
+    cands += art[:1]
+    if st.get("img"):
+        cands.append(st["img"])
+    cands += art[1:]
+    seen, imgs, hashes = set(), [], []
+    for u in cands[:9]:
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        im = download_image(u)
+        if im is None or im.width < 640:
+            continue
+        h = phash(im)
+        if any(sum(a != b for a, b in zip(h, x)) < 8 for x in hashes):
+            continue
+        hashes.append(h)
+        imgs.append(im)
+        if len(imgs) >= max_n:
+            break
+    return imgs
 
 
 def make_base_frame(im, path, logo):
@@ -537,19 +580,49 @@ def run(cmd):
 
 
 # ------------------------------------------------------------------ video
-def render_segment(i, base, bar_png, logo_png, dur):
+MOTIONS = ["zoomin", "panleft", "zoomout", "panright"]
+
+
+def render_bg_clip(base, dur, motion, out):
+    frames = max(1, int(dur * FPS))
+    y = "ih/2-(ih/zoom/2)"
+    if motion == "zoomin":
+        z, x = f"1+0.12*on/{frames}", "iw/2-(iw/zoom/2)"
+    elif motion == "zoomout":
+        z, x = f"1.12-0.12*on/{frames}", "iw/2-(iw/zoom/2)"
+    elif motion == "panleft":      # picture slides to the left
+        z, x = "1.18", f"(iw-iw/zoom)*on/{frames}"
+    else:                          # panright: picture slides to the right
+        z, x = "1.18", f"(iw-iw/zoom)*(1-on/{frames})"
+    fc = f"[0:v]scale=2880:-1,zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={W}x{H}:fps={FPS},format=yuv420p[v]"
+    run(["ffmpeg", "-y", "-i", base, "-filter_complex", fc, "-map", "[v]", "-r", str(FPS),
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", out])
+
+
+def render_segment(i, bases, bar_png, logo_png, dur, motion_start=0):
     out = f"{WORK}/seg_{i}.mp4"
-    frames = int(dur * FPS)
-    zin = 0.09 / frames
-    z = f"min(1+{zin:.7f}*on,1.09)" if i % 2 == 0 else f"max(1.09-{zin:.7f}*on,1)"
+    n = len(bases)
+    clip_d = dur / n
+    clips = []
+    for j, b in enumerate(bases):
+        cd = clip_d if j < n - 1 else dur - clip_d * (n - 1)
+        c = f"{WORK}/bg_{i}_{j}.mp4"
+        render_bg_clip(b, cd, MOTIONS[(motion_start + j) % len(MOTIONS)], c)
+        clips.append(c)
+    if n > 1:
+        lst = f"{WORK}/list_{i}.txt"
+        open(lst, "w").write("".join(f"file '{os.path.abspath(c)}'\n" for c in clips))
+        bg = f"{WORK}/bg_{i}.mp4"
+        run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", bg])
+    else:
+        bg = clips[0]
     slide = "-W*pow(1-min(t/0.45,1),2)"
     fc = (
-        f"[0:v]scale=2880:-1,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}[bg];"
-        f"[bg][1:v]overlay=x='{slide}':y=0:format=auto[b1];"
+        f"[0:v][1:v]overlay=x='{slide}':y=0:format=auto[b1];"
         f"[b1][2:v]overlay=x='{slide}':y=0:format=auto[b2];"
         f"[b2][3:v]overlay=0:0:format=auto,format=yuv420p[v]"
     )
-    run(["ffmpeg", "-y", "-i", base,
+    run(["ffmpeg", "-y", "-i", bg,
          "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", bar_png,
          "-loop", "1", "-framerate", str(FPS), "-i", f"{WORK}/chev_%02d.png",
          "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", logo_png,
@@ -662,6 +735,7 @@ def main():
     slot = SLOT_OVERRIDE or ("morning" if now_npt.hour < 12 else "evening")
     log(f"now {now_npt:%Y-%m-%d %H:%M} NPT  slot={slot}")
 
+    # 1) collect last-10-hours main news first
     stories = pick_stories(fetch_news(now_utc), now_utc)
     log(f"picked {len(stories)} stories")
     if len(stories) < 3:
@@ -671,6 +745,7 @@ def main():
         full = article_text(st["link"]) if st.get("link") else ""
         if len(full) > len(st["summary"]):
             st["summary"] = full
+    # 2) then Gemini makes headline + short complete news
     write_scripts(stories)
     make_chevron_frames()
 
@@ -682,22 +757,26 @@ def main():
     label = "बिहानका" if slot == "morning" else "साँझका"
 
     segs, durs, narr = [], [], []
-    for i, s in enumerate(stories):
-        log(f"[{i + 1}/{len(stories)}] {s['cat']:8s} {s['headline']}")
-        im = download_image(s["img"]) if s["img"] else None
-        if im is None:
-            u = og_image(s["link"])
-            im = download_image(u) if u else None
-        base = f"{WORK}/base_{i}.jpg"
-        make_base_frame(im, base, logo)
+    motion_counter = 0
+    for i, st in enumerate(stories):
+        log(f"[{i + 1}/{len(stories)}] {st['cat']:8s} {st['headline']}")
+        imgs = collect_images(st)
+        log(f"    photos found: {len(imgs)}")
         bar_png = f"{WORK}/bar_{i}.png"
-        bar_image(s["headline"], fontpath).save(bar_png)
+        bar_image(st["headline"], fontpath).save(bar_png)
         mp3 = f"{WORK}/n_{i}.mp3"
-        tts(complete_text(s["script"], max_words=60), mp3)  # starts at the real news; no place/date read out
+        tts(complete_text(st["script"], max_words=60), mp3)  # starts at the real news; no place/date read out
         nl = duration(mp3)
         last = i == len(stories) - 1
         d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
-        segs.append(render_segment(i, base, bar_png, logo_png, d))
+        n = min(max(1, len(imgs)), max(1, int(d // 4.5)))   # photos used: at least 4.5 s each
+        bases = []
+        for j, im in enumerate((imgs or [None])[:n]):
+            base = f"{WORK}/base_{i}_{j}.jpg"
+            make_base_frame(im, base, logo)
+            bases.append(base)
+        segs.append(render_segment(i, bases, bar_png, logo_png, d, motion_counter))
+        motion_counter += len(bases)
         durs.append(d)
         narr.append(mp3)
 
