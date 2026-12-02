@@ -27,8 +27,8 @@ VOICE = env("TTS_VOICE", "ne-NP-SagarNeural")   # female: ne-NP-HemkalaNeural
 VOICE_RATE = env("TTS_RATE", "+25%")
 MUSIC_VOL = float(env("MUSIC_VOLUME", "0.045"))
 WHOOSH_VOL = float(env("WHOOSH_VOLUME", "0.5"))
-TRANSITION = env("TRANSITION", "slideleft")
-TRANS_SEC = 0.5
+TRANSITIONS = ["smoothleft", "circleopen", "slideleft", "diagtl", "wipeleft", "horzopen", "smoothright", "radial"]
+TRANS_SEC = 0.8
 IMG_CROP = float(env("IMG_CROP", "0.05"))
 GEMINI_KEY = env("GEMINI_API_KEY")
 GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
@@ -201,18 +201,27 @@ def pick_stories(items, now_utc):
 
 
 # ------------------------------------------------------------------ text (Gemini optional)
+def short_headline(t, limit=34):
+    parts = [p.strip() for p in re.split(r"[,:–—|]", t) if p.strip()]
+    h = parts[0] if parts and len(parts[0]) >= 12 else t
+    if len(h) > limit:
+        h = h[:limit].rsplit(" ", 1)[0]
+    return h
+
+
 def fallback_text(it):
-    sents = re.split(r"(?<=[।?!])\s+", it["summary"])
-    script = it["title"] + "। " + " ".join(sents[:2])
-    return it["title"], " ".join(script.split()[:45])
+    sents = [x for x in re.split(r"(?<=[।?!])\s+", it["summary"]) if x]
+    body = " ".join(sents[:2]) or it["title"]
+    return short_headline(it["title"]), " ".join(body.split()[:40])
 
 
 def write_scripts(stories):
     if GEMINI_KEY:
         prompt = (
             "तिमी नेपाली टेलिभिजनका समाचार वाचक हौ। तलका समाचारहरूको लागि प्रत्येकको 'headline' र 'script' लेख।\n"
-            "नियम: शुद्ध औपचारिक नेपाली। headline एक लाइनमा अट्ने, ४२ अक्षरभन्दा छोटो। "
-            "script २ वाक्य, २५-३५ शब्द, तथ्य मात्र, नयाँ तथ्य नथप। फोटो/स्रोतको नाम नलेख। "
+            "नियम: शुद्ध औपचारिक नेपाली। headline छोटो र मिठो, एक लाइनमा अट्ने, ३२ अक्षरभन्दा छोटो। "
+            "script मा headline दोहोर्याउन हुँदैन; २ वाक्य, २५-३५ शब्द, तथ्य मात्र, नयाँ तथ्य नथप। "
+            "फोटो/स्रोतको नाम नलेख। "
             "केवल JSON array फर्कार: [{\"headline\":\"..\",\"script\":\"..\"}, ...] उही क्रममा।\n\n"
         )
         for i, s in enumerate(stories, 1):
@@ -228,8 +237,9 @@ def write_scripts(stories):
                 arr = json.loads(re.sub(r"^```(?:json)?|```$", "", txt.strip()).strip())
                 if len(arr) == len(stories):
                     for s, a in zip(stories, arr):
-                        s["headline"] = clean(a.get("headline", "")) or s["title"]
-                        s["script"] = clean(a.get("script", "")) or fallback_text(s)[1]
+                        fh, fs = fallback_text(s)
+                        s["headline"] = clean(a.get("headline", "")) or fh
+                        s["script"] = clean(a.get("script", "")) or fs
                     log("gemini ok")
                     return
                 log("gemini wrong count, retry")
@@ -241,11 +251,27 @@ def write_scripts(stories):
         s["headline"], s["script"] = fallback_text(s)
 
 
+BS_MONTHS = ["बैशाख", "जेठ", "असार", "श्रावण", "भदौ", "असोज", "कार्तिक", "मंसिर", "पुष", "माघ", "फागुन", "चैत"]
+DIGITS = str.maketrans("0123456789", "०१२३४५६७८९")
+
+
+def bs_date_text(now_npt):
+    """Nepali (BS) date like '२०८३ साल मंसिर १७ गते'. Needs pip package nepali-datetime."""
+    try:
+        import nepali_datetime
+        d = nepali_datetime.date.from_datetime_date(now_npt.date())
+        return f"{str(d.year).translate(DIGITS)} साल {BS_MONTHS[d.month - 1]} {str(d.day).translate(DIGITS)} गते"
+    except Exception as ex:
+        log("BS date failed:", ex)
+        return ""
+
+
 # ------------------------------------------------------------------ graphics
 def find_font(weight="ExtraBold"):
-    cands = glob.glob(f"fonts/Mukta-{weight}.ttf") + glob.glob(f"fonts/**/Mukta-{weight}.ttf", recursive=True)
-    if cands:
-        return cands[0]
+    for p in glob.glob("**/*.ttf", recursive=True) + glob.glob("**/*.TTF", recursive=True):
+        n = p.lower().replace(" ", "").replace("-", "").replace("_", "")
+        if "mukta" in n and weight.lower() in n and WORK not in p:
+            return p
     dst = f"{WORK}/Mukta-{weight}.ttf"
     if not os.path.exists(dst):
         r = requests.get(f"https://raw.githubusercontent.com/google/fonts/main/ofl/mukta/Mukta-{weight}.ttf",
@@ -276,7 +302,7 @@ def logo_overlay(logo, width=380):
     return canvas
 
 
-def fit_text(draw, text, fontpath, max_w, start=50, minimum=30):
+def fit_text(draw, text, fontpath, max_w, start=54, minimum=32):
     size = start
     while size >= minimum:
         f = ImageFont.truetype(fontpath, size)
@@ -314,6 +340,24 @@ def bar_image(headline, fontpath):
     return img
 
 
+def sweep_image():
+    """Branded blue+red slanted panel that sweeps across the screen on every transition."""
+    pw = 760
+    im = Image.new("RGBA", (pw, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    sl = 220
+
+    def band(x0, x1, col):
+        d.polygon([(x0 + sl, 0), (x1 + sl, 0), (x1, H), (x0, H)], fill=col)
+
+    band(0, 60, (255, 255, 255, 235))
+    band(60, 380, (10, 60, 215, 245))
+    band(380, 420, (255, 255, 255, 235))
+    band(420, 640, (226, 0, 27, 245))
+    band(640, 680, (255, 212, 0, 245))
+    return im
+
+
 def download_image(url):
     try:
         r = requests.get(url, headers=UA, timeout=30)
@@ -341,7 +385,7 @@ def og_image(link):
 
 
 def make_base_frame(im, path, logo):
-    if im is None:  # no photo: blue background with big logo
+    if im is None:  # no photo (or intro): blue background with big logo
         bg = Image.new("RGB", (W, H), (8, 20, 60))
         d = ImageDraw.Draw(bg)
         for y in range(H):
@@ -423,14 +467,26 @@ def build_video(segs, durs):
     inputs = []
     for s in segs:
         inputs += ["-i", s]
+    sweep_path = f"{WORK}/sweep.png"
+    sweep_image().save(sweep_path)
+    inputs += ["-loop", "1", "-framerate", str(FPS), "-i", sweep_path]
+    sw = len(segs)
     fc, prev, length = "", "[0:v]", durs[0]
+    offs = []
     for k in range(1, len(segs)):
         off = length - TRANS_SEC
-        fc += f"{prev}[{k}:v]xfade=transition={TRANSITION}:duration={TRANS_SEC}:offset={off:.3f}[x{k}];"
+        offs.append(off)
+        tr = TRANSITIONS[(k - 1) % len(TRANSITIONS)]
+        fc += f"{prev}[{k}:v]xfade=transition={tr}:duration={TRANS_SEC}:offset={off:.3f}[x{k}];"
         prev = f"[x{k}]"
         length = length + durs[k] - TRANS_SEC
+    for j, off in enumerate(offs):  # branded sweep panel over every transition
+        fc += (f"{prev}[{sw}:v]overlay=x='W-(W+w)*(t-{off:.3f})/{TRANS_SEC + 0.1:.3f}':y=0:"
+               f"enable='between(t,{off:.3f},{off + TRANS_SEC + 0.1:.3f})':format=auto[s{j}];")
+        prev = f"[s{j}]"
+    fc += f"{prev}format=yuv420p[vout]"
     out = f"{WORK}/video_only.mp4"
-    run(["ffmpeg", "-y", *inputs, "-filter_complex", fc.rstrip(";"), "-map", prev, "-r", str(FPS),
+    run(["ffmpeg", "-y", *inputs, "-filter_complex", fc, "-map", "[vout]", "-t", f"{length:.3f}", "-r", str(FPS),
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", out])
     return out, length
 
@@ -444,7 +500,7 @@ def mix_audio(narr, durs, total):
     inputs, parts, labels, idx = [], [], [], 0
     for k, a in enumerate(narr):
         inputs += ["-i", a]
-        ms = int((starts[k] + (0.45 if k else 0.35)) * 1000)
+        ms = int((starts[k] + 0.3) * 1000)
         parts.append(f"[{idx}:a]aresample=44100,adelay={ms}|{ms},volume=1.6[n{k}]")
         labels.append(f"[n{k}]")
         idx += 1
@@ -523,21 +579,41 @@ def main():
     logo_png = f"{WORK}/logo_overlay.png"
     logo_overlay(logo).save(logo_png)
 
+    label = "बिहानका" if slot == "morning" else "साँझका"
+    date_txt = bs_date_text(now_npt)
+    intro = {
+        "cat": "intro", "img": None, "link": "",
+        "headline": (f"{date_txt} | " if date_txt else "") + f"{label} मुख्य समाचार",
+        "script": ("नमस्कार, हाम्रो चितवनमा तपाईंलाई स्वागत छ। "
+                   + (f"आज {date_txt}। " if date_txt else "") + f"{label} मुख्य समाचारहरू सुन्नुहोस्।"),
+    }
+    stories[-1]["script"] += " यस्तै ताजा समाचारका लागि हाम्रो चितवनसँगै रहनुहोस्।"
+    all_items = [intro] + stories
+    empty_logo_png = f"{WORK}/empty.png"
+    Image.new("RGBA", (W, H), (0, 0, 0, 0)).save(empty_logo_png)
+
     segs, durs, narr = [], [], []
-    for i, s in enumerate(stories):
-        log(f"[{i + 1}/{len(stories)}] {s['cat']:8s} {s['headline']}")
-        im = download_image(s["img"]) if s["img"] else None
-        if im is None:
-            u = og_image(s["link"])
-            im = download_image(u) if u else None
+    for i, s in enumerate(all_items):
+        log(f"[{i}/{len(stories)}] {s['cat']:8s} {s['headline']}")
+        is_intro = s["cat"] == "intro"
+        im = None
+        if not is_intro:
+            im = download_image(s["img"]) if s["img"] else None
+            if im is None:
+                u = og_image(s["link"])
+                im = download_image(u) if u else None
         base = f"{WORK}/base_{i}.jpg"
         make_base_frame(im, base, logo)
         bar_png = f"{WORK}/bar_{i}.png"
         bar_image(s["headline"], fontpath).save(bar_png)
         mp3 = f"{WORK}/n_{i}.mp3"
-        tts(s["script"], mp3)
-        d = max(6.0, duration(mp3) + 1.0)
-        segs.append(render_segment(i, base, bar_png, logo_png, d))
+        # anchor reads the headline first, then the news, all in one continuous flow
+        spoken = s["script"] if is_intro else f"{s['headline']}। {s['script']}"
+        tts(spoken, mp3)
+        nl = duration(mp3)
+        last = i == len(all_items) - 1
+        d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
+        segs.append(render_segment(i, base, bar_png, empty_logo_png if is_intro else logo_png, d))
         durs.append(d)
         narr.append(mp3)
 
@@ -548,7 +624,6 @@ def main():
          "-movflags", "+faststart", final])
     log(f"video ready: {total:.0f}s, {os.path.getsize(final) / 1e6:.1f} MB")
 
-    label = "बिहानका" if slot == "morning" else "साँझका"
     title = f"{label} मुख्य समाचार | हाम्रो चितवन"
     lines = "\n".join(f"• {s['headline']}" for s in stories)
     caption = f"{title}\n\n{lines}\n\n#हाम्रो_चितवन #नेपाल #समाचार #ताजा_खबर"
