@@ -1,512 +1,562 @@
-# -*- coding: utf-8 -*-
-"""Hamrai Khabar - Nepali news video bot (3 videos/day -> Facebook + YouTube)"""
-import os, re, io, json, time, glob, wave, subprocess, sys, shutil
+#!/usr/bin/env python3
+"""Hamro Chitwan - automatic news video bot
+Sources: Onlinekhabar + Setopati RSS | Topics: politics, accident, international, sports
+Output: 1920x1080 video, posted (scheduled) to Facebook at 7 AM / 7 PM Nepal time.
+"""
+import asyncio, glob, html, json, os, re, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-import feedparser, requests
-from PIL import Image, ImageDraw, ImageFont, ImageOps
-from google import genai
-from google.genai import types
 
-BASE = Path(__file__).parent
-WORK = BASE / "work"; WORK.mkdir(exist_ok=True)
+import feedparser
+import requests
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+W, H, FPS = 1920, 1080, 30
 NPT = timezone(timedelta(hours=5, minutes=45))
-W, H, FPS = 1280, 720, 25
-UA = {"User-Agent": "Mozilla/5.0 (compatible; HamraiKhabarBot/1.0)"}
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 
-def env(k, d=""):
-    v = os.getenv(k)
-    return v if v not in (None, "") else d
 
-MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
-TTS_MODEL = env("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
-IMG_MODEL = env("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image")
-VOICE = env("TTS_VOICE", "Charon")
-SPEED = float(env("TTS_SPEED", "1.2"))           # halka tez
-MUSIC_VOL = float(env("MUSIC_VOLUME", "0.045"))
-PRIVACY = env("UPLOAD_PRIVACY", "private")
+def env(name, default=""):
+    v = os.getenv(name)
+    return v.strip() if v and v.strip() else default
 
-FEEDS = [
-    "https://www.onlinekhabar.com/feed",
-    "https://www.setopati.com/feed",
-]
 
-# ---------------------------------------------------------------- slot
-def get_slot():
-    s = env("SLOT")
-    if s in ("morning", "evening"):
-        return s
-    return "morning" if datetime.now(NPT).hour < 12 else "evening"
-
-SLOT = get_slot()
-MAX_AGE = int(env("MAX_AGE_HOURS", "10"))
+HOURS = float(env("MAX_AGE_HOURS", "10"))
 MAX_STORIES = int(env("MAX_STORIES", "10"))
-SLOT_NE = {"morning": "बिहानको", "evening": "साँझको"}[SLOT]
-EDGE_VOICE = env("EDGE_VOICE", "ne-NP-SagarNeural")
-EDGE_RATE = env("EDGE_RATE", "+15%")
-USE_GEMINI_IMAGE = env("USE_GEMINI_IMAGE", "0") == "1"
+FEEDS = [u for u in env("FEEDS", "https://www.onlinekhabar.com/feed,https://www.setopati.com/feed").split(",") if u]
+VOICE = env("TTS_VOICE", "ne-NP-SagarNeural")   # female: ne-NP-HemkalaNeural
+VOICE_RATE = env("TTS_RATE", "+25%")
+MUSIC_VOL = float(env("MUSIC_VOLUME", "0.045"))
+WHOOSH_VOL = float(env("WHOOSH_VOLUME", "0.5"))
+TRANSITION = env("TRANSITION", "slideleft")
+TRANS_SEC = 0.5
+IMG_CROP = float(env("IMG_CROP", "0.05"))
+GEMINI_KEY = env("GEMINI_API_KEY")
+GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
+FB_PAGE_ID = env("FB_PAGE_ID")
+FB_TOKEN = env("FB_PAGE_TOKEN")
+FB_VERSION = env("FB_API_VERSION", "v24.0")
+NO_POST = env("NO_POST", "0") == "1"
+SLOT_OVERRIDE = env("SLOT")
 
-def sh(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if r.returncode != 0:
-        raise RuntimeError(f"cmd failed: {' '.join(map(str, cmd))[:200]}\n{r.stderr[-800:]}")
-    return r.stdout
+WORK = "work"
+os.makedirs(WORK, exist_ok=True)
 
-# ---------------------------------------------------------------- state
-STATE = BASE / "posted.json"
-def load_state():
-    try:
-        return json.loads(STATE.read_text(encoding="utf-8"))
-    except Exception:
-        return {"links": []}
 
-# ---------------------------------------------------------------- news
-def entry_image(e):
-    for m in list(e.get("media_content", [])) + list(e.get("media_thumbnail", [])):
-        if m.get("url"):
-            return m["url"]
-    for l in list(e.get("links", [])) + list(e.get("enclosures", [])):
-        if str(l.get("type", "")).startswith("image"):
-            return l.get("href") or l.get("url")
-    blob = ((e.get("content") or [{}])[0].get("value", "")) + e.get("summary", "")
-    m = re.search(r'<img[^>]+src=["\']([^"\']+)', blob)
-    return m.group(1) if m else None
+def log(*a):
+    print(*a, flush=True)
 
-def clean(t):
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t or "")).strip()
 
-def fetch_candidates(posted):
-    now = datetime.now(timezone.utc)
-    out, seen = [], set(posted)
-    for url in FEEDS:
-        try:
-            r = requests.get(url, headers=UA, timeout=25)
-            feed = feedparser.parse(r.content)
-        except Exception as ex:
-            print("feed fail", url, ex); continue
-        n = 0
-        for e in feed.entries:
-            link = e.get("link")
-            if not link or link in seen or not e.get("published_parsed"):
-                continue
-            ts = datetime(*e.published_parsed[:6], tzinfo=timezone.utc)
-            if now - ts > timedelta(hours=MAX_AGE) or ts > now + timedelta(minutes=10):
-                continue
-            seen.add(link); n += 1
-            out.append({"title": clean(e.get("title")), "summary": clean(e.get("summary"))[:400],
-                        "link": link, "image": entry_image(e), "ts": ts})
-        print(f"{url}: {n} fresh")
-    out.sort(key=lambda c: c["ts"], reverse=True)
-    return out[:150]
+# ------------------------------------------------------------------ topics
+CAT_ORDER = ["politics", "accident", "intl", "sports"]
+CAT_QUOTA = {"politics": 4, "accident": 2, "intl": 2, "sports": 2}
 
 KW = {
- "national_politics": "प्रधानमन्त्री मन्त्री मन्त्रालय संसद सांसद सरकार राष्ट्रपति दल कांग्रेस एमाले माओवादी रास्वपा नेकपा निर्वाचन चुनाव अदालत सर्वोच्च बजेट संविधान समिति सभापति नेता आयोग".split(),
- "accident": "दुर्घटना मृत्यु मृत्यु आगलागी बाढी पहिरो विपद् प्रहरी पक्राउ हत्या घाइते बेपत्ता भूकम्प विस्फोट".split(),
- "international_politics": "अमेरिका चीन भारत रुस युक्रेन इजरायल इरान ट्रम्प मोदी संयुक्त राष्ट्र युद्ध पाकिस्तान बंगलादेश जापान युरोप किम जोङ".split(),
- "sports": "क्रिकेट फुटबल खेलकुद गोल विकेट पदक खेलाडी प्रतियोगिता टुर्नामेन्ट च्याम्पियन रन".split(),
+    "politics": ["प्रधानमन्त्री", "प्रधानमन्त्रि", "मन्त्री", "मन्त्रिपरिषद", "सरकार", "संसद", "प्रतिनिधिसभा",
+                 "राष्ट्रिय सभा", "कांग्रेस", "एमाले", "माओवादी", "रास्वपा", "राप्रपा", "निर्वाचन", "चुनाव",
+                 "राष्ट्रपति", "उपराष्ट्रपति", "सभामुख", "सर्वोच्च", "संविधान", "विधेयक", "बजेट", "दल", "नेता",
+                 "अध्यक्ष", "सांसद", "आयोग", "मन्त्रालय", "प्रदेश सरकार", "मुख्यमन्त्री", "समाजवादी", "ओली",
+                 "देउवा", "प्रचण्ड", "बालेन", "स्थानीय तह"],
+    "accident": ["दुर्घटना", "ट्रक", "बस ", "खसेर", "आगलागी", "आगलागि", "बाढी", "पहिरो", "भूकम्प", "मृत्यु",
+                 "मृत", "घाइते", "बेपत्ता", "उद्धार", "डुबेर", "विस्फोट", "ज्यान गुमाए", "ज्यान गयो",
+                 "हेलिकप्टर", "विमान दुर्घटना", "भिडन्त", "सर्पदंश", "चट्याङ"],
+    "intl": ["अमेरिका", "ट्रम्प", "चीन", "भारत", "रुस", "युक्रेन", "इजरायल", "गाजा", "इरान", "पाकिस्तान",
+             "बंगलादेश", "संयुक्त राष्ट्र", "युरोप", "जापान", "बेलायत", "फ्रान्स", "जर्मनी", "उत्तर कोरिया",
+             "पुटिन", "जेलेन्स्की", "नेटो", "अफगानिस्तान", "साउदी", "अन्तर्राष्ट्रिय", "विश्व", "बाइडेन",
+             "मोदी", "सी जिनपिङ", "लेबनान", "सिरिया", "ताइवान", "कोरिया", "श्रीलंका", "भुटान"],
+    "sports": ["क्रिकेट", "फुटबल", "खेलकुद", "खेलाडी", "च्याम्पियन", "लिग", "विश्वकप", "गोल", "म्याच", "एशिया कप",
+               "पदक", "टी-२०", "टी२०", "ओडीआई", "टेस्ट", "एन्फा", "रोनाल्डो", "मेस्सी", "विराट", "रोहित",
+               "प्रिमियर", "चेल्सी", "लिभरपुल", "म्यानचेस्टर", "बार्सिलोना", "रियल म्याड्रिड", "टोली",
+               "प्रतियोगिता", "ट्रफी", "फाइनल", "सेमिफाइनल", "ओलम्पिक", "सागखेल", "टेनिस", "भलिबल"],
 }
+TAG_MAP = {"राजनीति": "politics", "दुर्घटना": "accident", "अन्तर्राष्ट्रिय": "intl", "विश्व": "intl",
+           "खेलकुद": "sports", "खेल": "sports", "politics": "politics", "sports": "sports", "world": "intl"}
+SKIP_TAGS = ["विचार", "अन्तर्वार्ता", "मनोरञ्जन", "जीवनशैली", "स्वास्थ्य", "फोटो फिचर", "ब्लग", "रेसिपी",
+             "प्रविधि", "कला", "साहित्य", "राशिफल", "फिचर"]
+BOOST = ["प्रधानमन्त्री", "मृत्यु", "ज्यान गुमाए", "राष्ट्रपति", "भूकम्प", "बाढी", "पहिरो", "सर्वोच्च", "नेपाल"]
 
-EXCLUDE = "रहस्य एलियन यूएफओ राशिफल मनोरञ्जन फिल्म गीत रेसिपी फेसन अन्तर्वार्ता विद्यार्थी स्वास्थ्य सौन्दर्य यात्रा पर्यटन कला साहित्य".split()
 
-def _toks(t):
+def clean(t):
+    t = re.sub(r"<[^>]+>", " ", t or "")
+    return re.sub(r"\s+", " ", html.unescape(t)).strip()
+
+
+def tokens(t):
     return {w for w in re.findall(r"[\u0900-\u097F\w]+", t) if len(w) > 2}
 
-def short_headline(t, n=36):
-    t = re.sub(r"\s+", " ", t).strip()
-    if len(t) <= n: return t
-    for part in re.split(r"\s*[,:;–—|]\s*", t):
-        if 10 <= len(part) <= n: return part
-    cut = t[:n].rsplit(" ", 1)[0]
-    return cut or t[:n]
 
-def heuristic_pick(cands):
-    """Gemini nachale (quota sakiye) - keyword ra duplicate-check bata free ma chhanne."""
-    scored = []
-    for c in cands:
-        text = c["title"] + " " + c["summary"]
-        if any(w in c["title"] for w in EXCLUDE): continue
-        cat = next((k for k, ws in KW.items() if any(w in text for w in ws)), None)
-        if not cat: continue
-        tk = _toks(c["title"])
-        dup = sum(1 for o in cands if o is not c and tk and len(tk & _toks(o["title"])) / max(1, len(tk | _toks(o["title"]))) > 0.35)
-        scored.append((dup, c["ts"], cat, c))
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)   # dherai site ma aayeko pahile, ani naya
-    res, seen = [], []
-    for dup, ts, cat, c in scored:
-        tk = _toks(c["title"])
-        if any(len(tk & o) / max(1, len(tk | o)) > 0.5 for o in seen): continue
-        seen.append(tk)
-        body = c["summary"] if len(c["summary"]) > 40 else c["title"]
-        cut = body[:300]
-        script = c["title"].rstrip("।.") + "। " + (cut[:cut.rfind("।") + 1] if "।" in cut else cut.rsplit(" ", 1)[0] + "।")
-        res.append({**c, "headline": short_headline(c["title"]), "script": script, "image_prompt": c["title"]})
-        if len(res) >= MAX_STORIES: break
-    return res
+def jaccard(a, b):
+    return len(a & b) / max(1, len(a | b))
 
-def pick_stories(client, cands):
-    items = [{"id": i, "title": c["title"], "summary": c["summary"]} for i, c in enumerate(cands)]
-    prompt = f"""You are the editor of a Nepali TV news bulletin. From the candidate items below choose the {MAX_STORIES} most famous / most talked-about / most important stories (stories covered by both sites or of big public interest rank higher) (fewer only if not enough qualify).
 
-ONLY allowed categories: national_politics, accident (durghatana/disasters/crime incidents), international_politics, sports.
-REJECT feature stories, lifestyle, entertainment, opinion, business-promotions, horoscope, health tips, and anything else.
-Merge duplicates (same event from different sites) into one. Order by importance.
+# ------------------------------------------------------------------ fetch
+def feed_image(e):
+    for key in ("media_content", "media_thumbnail"):
+        for m in e.get(key, []) or []:
+            if m.get("url"):
+                return m["url"]
+    for l in e.get("links", []) or []:
+        if l.get("type", "").startswith("image") and l.get("href"):
+            return l["href"]
+    body = ""
+    if e.get("content"):
+        body = e["content"][0].get("value", "")
+    body += e.get("summary", "")
+    m = re.search(r'<img[^>]+src=["\']([^"\']+)', body)
+    return m.group(1) if m else None
 
-For each chosen story return JSON object with:
-- id: candidate id (integer)
-- category: one of the allowed categories
-- headline: Nepali (Devanagari), ONE short line, max 6 words / 32 characters, punchy TV-style
-- script: Nepali (Devanagari), formal pure Nepali news-anchor style, 2-3 sentences (about 35-50 words), only facts from the item, presenting style like "...भनेका छन्", "...जानकारी दिएको छ". No greetings.
-- image_prompt: English, one sentence describing a generic realistic news photo for this story (no text, no logos, no identifiable real person)
 
-Return ONLY a JSON array.
-
-Candidates:
-{json.dumps(items, ensure_ascii=False)}"""
-    r, err = None, None
-    for m in [MODEL] + [x for x in env("GEMINI_FALLBACK_MODELS", "").split(",") if x]:
+def fetch_news(now_utc):
+    cutoff = now_utc - timedelta(hours=HOURS)
+    items = []
+    for url in FEEDS:
         try:
-            r = client.models.generate_content(model=m, contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3))
-            break
+            r = requests.get(url, headers=UA, timeout=30)
+            fp = feedparser.parse(r.content)
+            src = "setopati" if "setopati" in url else "onlinekhabar" if "onlinekhabar" in url else url
+            n = 0
+            for e in fp.entries:
+                ts = e.get("published_parsed") or e.get("updated_parsed")
+                if not ts:
+                    continue
+                dt = datetime(*ts[:6], tzinfo=timezone.utc)
+                if dt < cutoff:
+                    continue
+                tags = [t.get("term", "") for t in e.get("tags", []) or []]
+                items.append({"title": clean(e.get("title", "")), "summary": clean(e.get("summary", "")),
+                              "link": e.get("link", ""), "time": dt, "tags": tags, "src": src,
+                              "img": feed_image(e)})
+                n += 1
+            log(f"feed ok   {url}  total={len(fp.entries)} in-window={n}")
         except Exception as ex:
-            err = ex; print(f"selection model {m} failed:", str(ex)[:200])
-    if r is None:
-        print("Gemini selection unavailable -> free keyword selection:", str(err)[:120])
-        return heuristic_pick(cands)
-    data = json.loads(r.text)
-    if isinstance(data, dict):
-        data = next(iter(data.values()))
-    res, used = [], set()
-    for d in data:
-        try:
-            i = int(d["id"])
-            if i in used or not (0 <= i < len(cands)): continue
-            used.add(i)
-            res.append({**cands[i], "headline": d["headline"].strip(), "script": d["script"].strip(),
-                        "image_prompt": d.get("image_prompt", "news photo")})
-        except Exception:
-            continue
-    return res[:MAX_STORIES]
+            log(f"feed FAIL {url}: {ex}")
+    return items
 
-# ---------------------------------------------------------------- images
-def download_img(url):
-    r = requests.get(url, headers=UA, timeout=25)
-    r.raise_for_status()
-    im = Image.open(io.BytesIO(r.content)).convert("RGB")
-    if im.width < 500 or im.height < 280:
-        raise ValueError("small image")
-    return im
+
+def classify(it):
+    tagtxt = " ".join(it["tags"])
+    if any(s in tagtxt for s in SKIP_TAGS):
+        return None
+    for k, v in TAG_MAP.items():
+        if k in tagtxt:
+            return v
+    scores = {}
+    for cat, words in KW.items():
+        s = 0
+        for w in words:
+            if w in it["title"]:
+                s += 2
+            elif w in it["summary"][:300]:
+                s += 1
+        scores[cat] = s
+    best = max(scores.values())
+    if best == 0:
+        return None
+    for cat in ["accident", "sports", "politics", "intl"]:
+        if scores[cat] == best:
+            return cat
+
+
+def pick_stories(items, now_utc):
+    for it in items:
+        it["cat"] = classify(it)
+        it["tok"] = tokens(it["title"])
+    items = [i for i in items if i["cat"] and i["title"]]
+
+    items.sort(key=lambda i: (i["img"] is None, -i["time"].timestamp()))
+    uniq = []
+    for it in items:
+        if any(jaccard(it["tok"], u["tok"]) > 0.6 for u in uniq):
+            continue
+        uniq.append(it)
+    items = uniq
+
+    for it in items:  # "famous" score: covered by both sites counts most
+        s = 0.0
+        for o in items:
+            if o is not it and o["src"] != it["src"] and jaccard(it["tok"], o["tok"]) >= 0.3:
+                s += 4
+                break
+        s += sum(1 for b in BOOST if b in it["title"]) * 0.7
+        s += 1.0 if it["img"] else 0
+        age = (now_utc - it["time"]).total_seconds() / 3600
+        s += max(0, 1 - age / HOURS)
+        it["score"] = s
+    items.sort(key=lambda i: -i["score"])
+    final = []
+    for it in items:
+        if any(jaccard(it["tok"], f["tok"]) >= 0.3 and f["src"] != it["src"] for f in final):
+            continue
+        final.append(it)
+    items = final
+
+    chosen = []
+    for cat in CAT_ORDER:
+        chosen += [i for i in items if i["cat"] == cat][:CAT_QUOTA[cat]]
+    if len(chosen) < MAX_STORIES:
+        rest = [i for i in items if i not in chosen]
+        chosen += rest[:MAX_STORIES - len(chosen)]
+    chosen = chosen[:MAX_STORIES]
+    chosen.sort(key=lambda i: (CAT_ORDER.index(i["cat"]), -i["score"]))
+    return chosen
+
+
+# ------------------------------------------------------------------ text (Gemini optional)
+def fallback_text(it):
+    sents = re.split(r"(?<=[।?!])\s+", it["summary"])
+    script = it["title"] + "। " + " ".join(sents[:2])
+    return it["title"], " ".join(script.split()[:45])
+
+
+def write_scripts(stories):
+    if GEMINI_KEY:
+        prompt = (
+            "तिमी नेपाली टेलिभिजनका समाचार वाचक हौ। तलका समाचारहरूको लागि प्रत्येकको 'headline' र 'script' लेख।\n"
+            "नियम: शुद्ध औपचारिक नेपाली। headline एक लाइनमा अट्ने, ४२ अक्षरभन्दा छोटो। "
+            "script २ वाक्य, २५-३५ शब्द, तथ्य मात्र, नयाँ तथ्य नथप। फोटो/स्रोतको नाम नलेख। "
+            "केवल JSON array फर्कार: [{\"headline\":\"..\",\"script\":\"..\"}, ...] उही क्रममा।\n\n"
+        )
+        for i, s in enumerate(stories, 1):
+            prompt += f"{i}. शीर्षक: {s['title']}\n   विवरण: {s['summary'][:450]}\n"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
+        body = {"contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
+        for attempt in range(3):
+            try:
+                r = requests.post(url, json=body, timeout=120)
+                r.raise_for_status()
+                txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                arr = json.loads(re.sub(r"^```(?:json)?|```$", "", txt.strip()).strip())
+                if len(arr) == len(stories):
+                    for s, a in zip(stories, arr):
+                        s["headline"] = clean(a.get("headline", "")) or s["title"]
+                        s["script"] = clean(a.get("script", "")) or fallback_text(s)[1]
+                    log("gemini ok")
+                    return
+                log("gemini wrong count, retry")
+            except Exception as ex:
+                log(f"gemini attempt {attempt + 1} failed: {ex}")
+                time.sleep(5 * (attempt + 1))
+    log("using plain RSS text (no Gemini)")
+    for s in stories:
+        s["headline"], s["script"] = fallback_text(s)
+
+
+# ------------------------------------------------------------------ graphics
+def find_font(weight="ExtraBold"):
+    cands = glob.glob(f"fonts/Mukta-{weight}.ttf") + glob.glob(f"fonts/**/Mukta-{weight}.ttf", recursive=True)
+    if cands:
+        return cands[0]
+    dst = f"{WORK}/Mukta-{weight}.ttf"
+    if not os.path.exists(dst):
+        r = requests.get(f"https://raw.githubusercontent.com/google/fonts/main/ofl/mukta/Mukta-{weight}.ttf",
+                         headers=UA, timeout=60)
+        r.raise_for_status()
+        open(dst, "wb").write(r.content)
+    return dst
+
+
+def load_logo():
+    path = next((p for p in ["Logo.png", "logo.png", "LOGO.png"] if os.path.exists(p)), None)
+    if not path:
+        return None
+    im = Image.open(path).convert("RGBA")
+    if im.getchannel("A").getextrema()[0] == 255:  # no transparency: make black background transparent
+        import numpy as np
+        a = np.asarray(im.convert("RGB")).max(axis=2).astype("float32")
+        im.putalpha(Image.fromarray(np.clip((a - 12) * 6, 0, 255).astype("uint8")))
+    bbox = im.getbbox()
+    return im.crop(bbox) if bbox else im
+
+
+def logo_overlay(logo, width=380):
+    canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    if logo is not None:
+        h = int(logo.height * width / logo.width)
+        canvas.alpha_composite(logo.resize((width, h), Image.LANCZOS), (W - width - 40, 28))
+    return canvas
+
+
+def fit_text(draw, text, fontpath, max_w, start=50, minimum=30):
+    size = start
+    while size >= minimum:
+        f = ImageFont.truetype(fontpath, size)
+        if draw.textlength(text, font=f) <= max_w:
+            return f, text
+        size -= 2
+    f = ImageFont.truetype(fontpath, minimum)
+    while draw.textlength(text + "…", font=f) > max_w and len(text) > 5:
+        text = text[:-1]
+    return f, text.rstrip() + "…"
+
+
+def bar_image(headline, fontpath):
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    x0, x1, y0, y1 = 267, 1622, 962, 1052
+    bh = y1 - y0
+    grad = Image.new("RGBA", (x1 - x0, bh))
+    gd = ImageDraw.Draw(grad)
+    for x in range(x1 - x0):
+        t = x / (x1 - x0)
+        gd.line([(x, 0), (x, bh)], fill=(int(120 + 115 * min(1, t * 1.6)), int(5 + 10 * t), int(15 + 15 * t), 255))
+    img.paste(grad, (x0, y0))
+    d = ImageDraw.Draw(img)
+    d.polygon([(x0, y0), (x0 + 236, y0), (x0 + 196, y1), (x0, y1)], fill=(244, 240, 236, 255))
+    for i, c in enumerate([(226, 28, 36), (247, 148, 29), (255, 212, 0)]):
+        ox = x0 + 28 + i * 44
+        d.polygon([(ox, y0 + 22), (ox + 24, y0 + 22), (ox + 48, y0 + bh // 2), (ox + 24, y1 - 22),
+                   (ox, y1 - 22), (ox + 24, y0 + bh // 2)], fill=c + (255,))
+    tx0, tx1 = x0 + 256, x1 - 20
+    f, text = fit_text(d, headline, fontpath, tx1 - tx0 - 20)
+    tw = d.textlength(text, font=f)
+    tx, ty = tx0 + (tx1 - tx0 - tw) / 2, y0 + bh / 2
+    d.text((tx + 2, ty + 3), text, font=f, fill=(0, 0, 0, 120), anchor="lm")
+    d.text((tx, ty), text, font=f, fill=(255, 255, 255, 255), anchor="lm")
+    return img
+
+
+def download_image(url):
+    try:
+        r = requests.get(url, headers=UA, timeout=30)
+        r.raise_for_status()
+        path = f"{WORK}/dl_{abs(hash(url))}.img"
+        open(path, "wb").write(r.content)
+        im = Image.open(path)
+        im.load()
+        if im.width < 480 or im.height < 270:
+            return None
+        return im.convert("RGB")
+    except Exception as ex:
+        log("image fail:", str(ex)[:80])
+        return None
+
 
 def og_image(link):
-    t = requests.get(link, headers=UA, timeout=25).text
-    for pat in (r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)',
-                r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image["\']'):
-        m = re.search(pat, t)
-        if m: return m.group(1).replace("&amp;", "&")
-    return None
-
-def ai_image(client, prompt):
-    full = f"Photorealistic news photograph, 16:9, natural lighting, no text, no logos, no watermark. {prompt}"
     try:
-        if not USE_GEMINI_IMAGE: raise RuntimeError("gemini image disabled (free quota saver)")
-        r = client.models.generate_content(model=IMG_MODEL, contents=full,
-            config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]))
-        for p in r.candidates[0].content.parts:
-            if getattr(p, "inline_data", None) and p.inline_data.data:
-                return Image.open(io.BytesIO(p.inline_data.data)).convert("RGB")
-    except Exception as ex:
-        print("gemini image fail:", str(ex)[:150])
-    try:
-        from urllib.parse import quote
-        r = requests.get(f"https://image.pollinations.ai/prompt/{quote(full)}?width=1280&height=720&nologo=true", timeout=45)
-        return Image.open(io.BytesIO(r.content)).convert("RGB")
-    except Exception as ex:
-        print("pollinations fail:", str(ex)[:150])
-    return None
+        r = requests.get(link, headers=UA, timeout=30)
+        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', r.text) or \
+            re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image', r.text)
+        return html.unescape(m.group(1)) if m else None
+    except Exception:
+        return None
 
-def get_bg(client, s):
-    im = None
-    if s.get("image"):
-        try: im = download_img(s["image"])
-        except Exception: pass
-    if im is None:
-        try:
-            u = og_image(s["link"])
-            if u: im = download_img(u)
-        except Exception: pass
-    if im is not None:
-        # source logo / watermark hataunna: kinara crop
-        w, h = im.size
-        im = im.crop((int(w * .04), int(h * .03), int(w * .96), int(h * .91)))
+
+def make_base_frame(im, path, logo):
+    if im is None:  # no photo: blue background with big logo
+        bg = Image.new("RGB", (W, H), (8, 20, 60))
+        d = ImageDraw.Draw(bg)
+        for y in range(H):
+            d.line([(0, y), (W, y)], fill=(8, 20 + int(40 * y / H), 60 + int(70 * y / H)))
+        if logo is not None:
+            lw = 1000
+            lh = int(logo.height * lw / logo.width)
+            bg = bg.convert("RGBA")
+            bg.alpha_composite(logo.resize((lw, lh), Image.LANCZOS), ((W - lw) // 2, (H - lh) // 2 - 60))
+            bg = bg.convert("RGB")
+        bg.save(path)
+        return
+    cw, ch = im.size
+    cx, cy = int(cw * IMG_CROP), int(ch * IMG_CROP)
+    im = im.crop((cx, cy, cw - cx, ch - cy))
+    ar = im.width / im.height
+    if 1.2 <= ar <= 2.2:
+        base = ImageOps.fit(im, (W, H), Image.LANCZOS, centering=(0.5, 0.4))
     else:
-        im = ai_image(client, s["image_prompt"])
-    if im is None:
-        im = Image.new("RGB", (1920, 1080), (10, 30, 90))
-    return ImageOps.fit(im, (1920, 1080), method=Image.LANCZOS)
+        base = ImageOps.fit(im, (W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(40))
+        base = Image.eval(base, lambda v: int(v * 0.55))
+        fg = ImageOps.contain(im, (W, int(H * 0.9)), Image.LANCZOS)
+        base.paste(fg, ((W - fg.width) // 2, (H - fg.height) // 2 - 30))
+    base.save(path, quality=95)
 
-# ---------------------------------------------------------------- overlay
-def load_font(size):
-    paths = [str(BASE / "font.ttf")] + glob.glob("/usr/share/fonts/**/NotoSansDevanagari-Bold.ttf", recursive=True) \
-        + glob.glob("/usr/share/fonts/**/NotoSansDevanagari*Bold*.ttf", recursive=True) \
-        + glob.glob("/usr/share/fonts/**/Noto*Devanagari*.ttf", recursive=True)
-    for p in paths:
-        if os.path.exists(p):
-            try: return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM)
-            except Exception:
-                try: return ImageFont.truetype(p, size)
-                except Exception: pass
-    return ImageFont.load_default()
 
-def make_overlay(headline, path):
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
-    for y in range(H - 230, H):
-        d.line([(0, y), (W, y)], fill=(0, 0, 0, int(170 * (y - (H - 230)) / 230)))
-    y0, y1 = 570, 645; mid = (y0 + y1) // 2
-    d.polygon([(225, y0), (1215, y0), (1191, y1), (201, y1)], fill=(196, 14, 28, 255))
-    d.polygon([(70, y0), (240, y0), (216, y1), (46, y1)], fill=(255, 255, 255, 255))
-    for i in range(3):
-        x = 92 + i * 36
-        d.polygon([(x, y0 + 16), (x + 14, y0 + 16), (x + 30, mid), (x + 14, y1 - 16), (x, y1 - 16), (x + 16, mid)],
-                  fill=(245, 150, 20, 255))
-    size = 44
-    while size > 22:
-        f = load_font(size)
-        if d.textlength(headline, font=f) <= 880: break
-        size -= 2
-    d.text((725, mid), headline, font=f, fill="white", anchor="mm")
-    logo = BASE / "Logo.png"
-    if logo.exists():
-        lg = Image.open(logo).convert("RGBA"); r = 70 / lg.height
-        lg = lg.resize((int(lg.width * r), 70), Image.LANCZOS)
-        im.alpha_composite(lg, (24, 18))
-    im.save(path)
+# ------------------------------------------------------------------ audio
+async def _tts(text, out):
+    import edge_tts
+    await edge_tts.Communicate(text, VOICE, rate=VOICE_RATE).save(out)
 
-# ---------------------------------------------------------------- audio / video
-STYLE = "formal Nepali TV news anchor, clear, confident, steady and slightly brisk"
 
-def tts_gemini(client, text, out_wav):
-    import base64
-    last = None
-    for a in range(5):
+def tts(text, out):
+    for attempt in range(4):
         try:
-            if "tts" in TTS_MODEL and TTS_MODEL.startswith("gemini-3"):
-                # Gemini 3.x TTS: Interactions API (google-genai >= 2.25.0)
-                it = client.interactions.create(
-                    model=TTS_MODEL,
-                    input=[{"type": "user_input", "content": [{
-                        "type": "text", "text": text,
-                        "annotations": [{"type": "speech_metadata", "style": STYLE}]}]}],
-                    response_format={"type": "audio"},
-                    generation_config={"speech_config": [{"voice": VOICE}]},
-                )
-                data = base64.b64decode(it.output_audio.data)
-                if data[:4] == b"RIFF":
-                    Path(out_wav).write_bytes(data)
-                else:  # raw PCM 24k mono 16-bit
-                    with wave.open(str(out_wav), "wb") as wf:
-                        wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(data)
-            else:
-                # Gemini 2.5 TTS models
-                r = client.models.generate_content(model=TTS_MODEL, contents=f"Read in Nepali as a {STYLE}:\n\n{text}",
-                    config=types.GenerateContentConfig(response_modalities=["AUDIO"],
-                        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)))))
-                pcm = r.candidates[0].content.parts[0].inline_data.data
-                with wave.open(str(out_wav), "wb") as wf:
-                    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(pcm)
-            return
-        except Exception as ex:
-            last = ex; print("tts retry:", str(ex)[:200])
-            if "PerDay" in str(ex) or "not found" in str(ex).lower() or "NOT_FOUND" in str(ex): raise
-            time.sleep(6 * (a + 1))
-    raise last
-
-def tts_edge(text, out_wav):
-    import asyncio, edge_tts
-    mp3 = Path(str(out_wav) + ".mp3")
-    async def go():
-        await edge_tts.Communicate(text, EDGE_VOICE, rate=EDGE_RATE).save(str(mp3))
-    last = None
-    for a in range(3):
-        try:
-            asyncio.run(go())
-            if mp3.exists() and mp3.stat().st_size > 2000:
-                sh(["ffmpeg", "-y", "-i", str(mp3), "-ar", "44100", "-ac", "1", str(out_wav)])
+            asyncio.run(_tts(text, out))
+            if os.path.getsize(out) > 2000:
                 return
         except Exception as ex:
-            last = ex; time.sleep(3 * (a + 1))
-    raise last or RuntimeError("edge tts empty")
+            log(f"tts attempt {attempt + 1} failed: {ex}")
+        time.sleep(3 * (attempt + 1))
+    raise RuntimeError("TTS failed")
 
-def tts_gemini_fast(client, text, out_wav):
-    raw = Path(str(out_wav) + ".g.wav")
-    tts_gemini(client, text, raw)
-    sh(["ffmpeg", "-y", "-i", str(raw), "-af", f"atempo={SPEED}", "-ar", "44100", "-ac", "1", str(out_wav)])
 
-def make_all_audio(client, stories):
-    """Gemini voice jaha samma chalchha tyahi samma; limit sakiye pachhi baki samachar Sagar (edge) voice ma."""
-    paths, gemini_ok = [], env("TTS_ENGINE", "gemini") != "edge"
-    g = e = 0
-    for k, s in enumerate(stories):
-        out = WORK / f"raw{k}.wav"
-        done = False
-        print(f"voice {k}...", flush=True)
-        if gemini_ok:
-            try:
-                tts_gemini_fast(client, s["script"], out); done = True; g += 1
-            except Exception as ex:
-                gemini_ok = False
-                print(f"gemini voice stopped at story {k}, rest -> Sagar:", str(ex)[:200])
-        if not done:
-            try:
-                tts_edge(s["script"], out); done = True; e += 1
-            except Exception as ex:
-                print(f"edge voice failed on story {k}:", str(ex)[:200])
-        paths.append(out if done else None)
-    print(f"voices: gemini={g} sagar={e}")
-    return paths
+def duration(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    return float(r.stdout.strip())
 
-def duration(p):
-    return float(sh(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)]).strip())
 
-def make_clip(i, bg, headline, raw_wav):
-    bgp, ovp, vp, clip = WORK / f"bg{i}.jpg", WORK / f"ov{i}.png", WORK / f"v{i}.wav", WORK / f"clip{i}.mp4"
-    bg.save(bgp, quality=92); make_overlay(headline, ovp)
-    sh(["ffmpeg", "-y", "-i", str(raw_wav), "-af", "dynaudnorm,apad=pad_dur=0.4",
-        "-ar", "44100", "-ac", "2", str(vp)])
-    dur = duration(vp)
-    sh(["ffmpeg", "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(bgp), "-loop", "1", "-i", str(ovp), "-i", str(vp),
-        "-filter_complex",
-        f"[0:v]zoompan=z='min(1+0.00035*on,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={FPS}[v];"
-        f"[v][1:v]overlay=0:0,format=yuv420p[o]",
-        "-map", "[o]", "-map", "2:a", "-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-r", str(FPS), "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "160k", str(clip)])
-    return clip, dur
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        log(" ".join(cmd)[:400])
+        log(r.stderr[-1500:])
+        raise RuntimeError("ffmpeg failed")
 
-def edge_frame(clip, last):
-    out = WORK / f"{clip.stem}_{'last' if last else 'first'}.png"
-    args = ["ffmpeg", "-y"] + (["-sseof", "-0.15"] if last else []) + ["-i", str(clip), "-frames:v", "1", "-update", "1", str(out)]
-    sh(args)
-    return Image.open(out).convert("RGB")
 
-def make_transition(i, a_img, b_img):
-    out = WORK / f"trans{i}.mp4"
-    n, sl = 15, 150
-    p = subprocess.Popen(["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-        "-i", str(BASE / "whoosh.mp3"), "-t", "0.6", "-vf", "format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "23", "-r", str(FPS), "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "160k", "-shortest", str(out)],
-        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    for k in range(n):
-        t = k / (n - 1)
-        if t <= 0.5:
-            fr = a_img.copy(); x = -sl + (W + sl) * (t * 2); d = ImageDraw.Draw(fr)
-            d.polygon([(0, 0), (x + sl + 40, 0), (x + 40, H), (0, H)], fill=(20, 40, 120))
-            d.polygon([(0, 0), (x + sl, 0), (x, H), (0, H)], fill=(196, 14, 28))
-        else:
-            fr = b_img.copy(); x = -sl + (W + sl) * ((t - 0.5) * 2); d = ImageDraw.Draw(fr)
-            d.polygon([(x + sl, 0), (W, 0), (W, H), (x, H)], fill=(20, 40, 120))
-            d.polygon([(x + sl + 40, 0), (W, 0), (W, H), (x + 40, H)], fill=(196, 14, 28))
-        p.stdin.write(fr.tobytes())
-    p.stdin.close(); p.wait()
+# ------------------------------------------------------------------ video
+def render_segment(i, base, bar_png, logo_png, dur):
+    out = f"{WORK}/seg_{i}.mp4"
+    frames = int(dur * FPS)
+    zin = 0.09 / frames
+    z = f"min(1+{zin:.7f}*on,1.09)" if i % 2 == 0 else f"max(1.09-{zin:.7f}*on,1)"
+    fc = (
+        f"[0:v]scale=2880:-1,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}[bg];"
+        f"[bg][1:v]overlay=x='-W*pow(1-min(t/0.45,1),2)':y=0:format=auto[b];"
+        f"[b][2:v]overlay=0:0:format=auto,format=yuv420p[v]"
+    )
+    run(["ffmpeg", "-y", "-i", base,
+         "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", bar_png,
+         "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", logo_png,
+         "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}", "-r", str(FPS),
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", out])
     return out
 
-def build_video(clips):
-    lst = WORK / "list.txt"
-    lst.write_text("".join(f"file '{c.resolve()}'\n" for c in clips))
-    joined, final = WORK / "joined.mp4", BASE / "final.mp4"
-    sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(joined)])
-    music = BASE / "for news .mp3"
-    if not music.exists():
-        c = [m for m in glob.glob(str(BASE / "*.mp3")) if "whoosh" not in m.lower()]
-        music = Path(c[0]) if c else None
-    mixed = False
+
+def build_video(segs, durs):
+    inputs = []
+    for s in segs:
+        inputs += ["-i", s]
+    fc, prev, length = "", "[0:v]", durs[0]
+    for k in range(1, len(segs)):
+        off = length - TRANS_SEC
+        fc += f"{prev}[{k}:v]xfade=transition={TRANSITION}:duration={TRANS_SEC}:offset={off:.3f}[x{k}];"
+        prev = f"[x{k}]"
+        length = length + durs[k] - TRANS_SEC
+    out = f"{WORK}/video_only.mp4"
+    run(["ffmpeg", "-y", *inputs, "-filter_complex", fc.rstrip(";"), "-map", prev, "-r", str(FPS),
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", out])
+    return out, length
+
+
+def mix_audio(narr, durs, total):
+    starts = [0.0]
+    for k in range(1, len(durs)):
+        starts.append(starts[-1] + durs[k - 1] - TRANS_SEC)
+    music = next((p for p in glob.glob("*.mp3") if "whoosh" not in p.lower()), None)
+    whoosh = next((p for p in glob.glob("*.mp3") if "whoosh" in p.lower()), None)
+    inputs, parts, labels, idx = [], [], [], 0
+    for k, a in enumerate(narr):
+        inputs += ["-i", a]
+        ms = int((starts[k] + (0.45 if k else 0.35)) * 1000)
+        parts.append(f"[{idx}:a]aresample=44100,adelay={ms}|{ms},volume=1.6[n{k}]")
+        labels.append(f"[n{k}]")
+        idx += 1
+    if whoosh:
+        for k in range(1, len(durs)):
+            inputs += ["-i", whoosh]
+            ms = int(max(0, starts[k] - 0.1) * 1000)
+            parts.append(f"[{idx}:a]aresample=44100,atrim=0:1.2,adelay={ms}|{ms},volume={WHOOSH_VOL}[w{k}]")
+            labels.append(f"[w{k}]")
+            idx += 1
     if music:
-        try:
-            sh(["ffmpeg", "-y", "-i", str(joined), "-stream_loop", "-1", "-i", str(music), "-filter_complex",
-                f"[1:a]volume={MUSIC_VOL}[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
-                "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest", str(final)])
-            mixed = True
-        except Exception as ex:
-            print("MUSIC FILE BAD -> video bina music ko:", music.name, music.stat().st_size, "bytes;", str(ex)[-200:])
-    if not mixed:
-        shutil.copy(joined, final)
-    return final
+        inputs += ["-stream_loop", "-1", "-i", music]
+        parts.append(f"[{idx}:a]aresample=44100,volume={MUSIC_VOL},atrim=0:{total:.2f},"
+                     f"afade=t=out:st={max(0, total - 2.5):.2f}:d=2.5[m]")
+        labels.append("[m]")
+    mix = "".join(labels) + f"amix=inputs={len(labels)}:normalize=0:duration=longest,atrim=0:{total:.2f}[a]"
+    out = f"{WORK}/audio.m4a"
+    run(["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(parts) + ";" + mix, "-map", "[a]",
+         "-c:a", "aac", "-b:a", "160k", out])
+    return out
 
-# ---------------------------------------------------------------- upload
-def upload_facebook(path, title, desc):
-    pid, tok = env("FB_PAGE_ID"), env("FB_PAGE_TOKEN")
-    if not (pid and tok): print("FB skipped"); return False
-    with open(path, "rb") as f:
-        r = requests.post(f"https://graph-video.facebook.com/v21.0/{pid}/videos",
-            data={"access_token": tok, "title": title, "description": desc}, files={"source": f}, timeout=(30, 1500))
-    print("FB:", r.status_code, r.text[:300])
-    return r.ok
 
-def upload_youtube(path, title, desc):
-    cid, sec, rt = env("YT_CLIENT_ID"), env("YT_CLIENT_SECRET"), env("YT_REFRESH_TOKEN")
-    if not (cid and sec and rt): print("YT skipped"); return False
-    from google.oauth2.credentials import Credentials
-    from googleapiclient.discovery import build
-    from googleapiclient.http import MediaFileUpload
-    cred = Credentials(None, refresh_token=rt, token_uri="https://oauth2.googleapis.com/token",
-                       client_id=cid, client_secret=sec, scopes=["https://www.googleapis.com/auth/youtube.upload"])
-    yt = build("youtube", "v3", credentials=cred)
-    body = {"snippet": {"title": title[:100], "description": desc[:4900], "categoryId": "25",
-                        "tags": ["Nepal", "Nepali news", "नेपाली समाचार", "हाम्रो खबर"]},
-            "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}}
-    req = yt.videos().insert(part="snippet,status", body=body, media_body=MediaFileUpload(str(path), chunksize=8 * 1024 * 1024, resumable=True))
-    resp = None
-    while resp is None:
-        st, resp = req.next_chunk()
-    print("YT:", resp.get("id"))
-    return True
+# ------------------------------------------------------------------ facebook
+def next_slot_time(now_npt):
+    for h in (7, 19):
+        t = now_npt.replace(hour=h, minute=0, second=0, microsecond=0)
+        if t > now_npt:
+            return t
+    return (now_npt + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
 
-# ---------------------------------------------------------------- main
-def main():
-    client = genai.Client(api_key=env("GEMINI_API_KEY"), http_options=types.HttpOptions(api_version="v1beta", timeout=90000))
-    state = load_state()
-    cands = fetch_candidates(state["links"])
-    print(f"slot={SLOT} age={MAX_AGE}h max={MAX_STORIES} candidates={len(cands)}")
-    if len(cands) < 3: sys.exit("not enough news")
-    stories = pick_stories(client, cands)
-    print("picked", len(stories))
-    clips, used, chapters, t = [], [], [], 0.0
-    prev_last = None
-    print("making voices...", flush=True)
-    audio = make_all_audio(client, stories)
-    print("voices done, rendering clips...", flush=True)
-    for k, s in enumerate(stories):
-        i = len(used)
-        try:
-            raw = audio[k]
-            if raw is None: continue
-            print(f"story {k}: photo", flush=True)
-            bg = get_bg(client, s)
-            print(f"story {k}: clip", flush=True)
-            clip, dur = make_clip(i, bg, s["headline"], raw)
-            first = edge_frame(clip, False)
-            if prev_last is not None:
-                clips.append(make_transition(i, prev_last, first)); t += 0.6
-            prev_last = edge_frame(clip, True)
-            chapters.append(f"{int(t // 60):02d}:{int(t % 60):02d} {s['headline']}")
-            clips.append(clip); t += dur; used.append(s["link"])
-            print("ok", i, s["headline"])
-        except Exception as ex:
-            print("story fail:", s["headline"], str(ex)[:300])
-    if len(used) < 3: sys.exit("too few stories rendered")
-    print("joining video...", flush=True)
-    final = build_video(clips)
-    print("uploading...", flush=True)
-    today = datetime.now(NPT).strftime("%Y-%m-%d")
-    title = f"हाम्रो खबर | {SLOT_NE} मुख्य समाचार | {today}"
-    desc = title + "\n\n" + "\n".join(chapters) + "\n\n#नेपालीसमाचार #HamraiKhabar #Nepal"
-    ok_fb = upload_facebook(final, title, desc)
-    try: ok_yt = upload_youtube(final, title, desc)
-    except Exception as ex: print("YT fail:", str(ex)[:400]); ok_yt = False
-    if ok_fb or ok_yt:
-        state["links"] = (state["links"] + used)[-600:]
-        STATE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+def post_facebook(video, title, caption, publish_at_npt):
+    if not (FB_PAGE_ID and FB_TOKEN):
+        log("FB secrets missing - skipping post")
+        return
+    url = f"https://graph-video.facebook.com/{FB_VERSION}/{FB_PAGE_ID}/videos"
+    secs = (publish_at_npt - datetime.now(NPT)).total_seconds()
+    data = {"access_token": FB_TOKEN, "title": title, "description": caption}
+    scheduled = secs >= 11 * 60
+    if scheduled:
+        data.update({"published": "false", "scheduled_publish_time": str(int(publish_at_npt.timestamp()))})
+        log(f"scheduling for {publish_at_npt:%Y-%m-%d %H:%M} NPT")
     else:
-        sys.exit("both uploads failed")
+        log("too close to publish time - posting now")
+    for attempt in (1, 2):
+        with open(video, "rb") as f:
+            r = requests.post(url, data=data, files={"source": f}, timeout=1800)
+        log("facebook:", r.status_code, r.text[:300])
+        if r.ok:
+            return
+        if scheduled and attempt == 1:  # scheduling rejected -> publish now
+            data.pop("published", None)
+            data.pop("scheduled_publish_time", None)
+            scheduled = False
+            continue
+        break
+    raise RuntimeError("Facebook upload failed")
+
+
+# ------------------------------------------------------------------ main
+def main():
+    now_utc = datetime.now(timezone.utc)
+    now_npt = now_utc.astimezone(NPT)
+    slot = SLOT_OVERRIDE or ("morning" if now_npt.hour < 12 else "evening")
+    log(f"now {now_npt:%Y-%m-%d %H:%M} NPT  slot={slot}")
+
+    stories = pick_stories(fetch_news(now_utc), now_utc)
+    log(f"picked {len(stories)} stories")
+    if len(stories) < 3:
+        log("Too few stories found - stopping (nothing posted).")
+        sys.exit(0)
+    write_scripts(stories)
+
+    fontpath = find_font("ExtraBold")
+    logo = load_logo()
+    logo_png = f"{WORK}/logo_overlay.png"
+    logo_overlay(logo).save(logo_png)
+
+    segs, durs, narr = [], [], []
+    for i, s in enumerate(stories):
+        log(f"[{i + 1}/{len(stories)}] {s['cat']:8s} {s['headline']}")
+        im = download_image(s["img"]) if s["img"] else None
+        if im is None:
+            u = og_image(s["link"])
+            im = download_image(u) if u else None
+        base = f"{WORK}/base_{i}.jpg"
+        make_base_frame(im, base, logo)
+        bar_png = f"{WORK}/bar_{i}.png"
+        bar_image(s["headline"], fontpath).save(bar_png)
+        mp3 = f"{WORK}/n_{i}.mp3"
+        tts(s["script"], mp3)
+        d = max(6.0, duration(mp3) + 1.0)
+        segs.append(render_segment(i, base, bar_png, logo_png, d))
+        durs.append(d)
+        narr.append(mp3)
+
+    video, total = build_video(segs, durs)
+    audio = mix_audio(narr, durs, total)
+    final = f"{WORK}/final.mp4"
+    run(["ffmpeg", "-y", "-i", video, "-i", audio, "-c:v", "copy", "-c:a", "copy", "-shortest",
+         "-movflags", "+faststart", final])
+    log(f"video ready: {total:.0f}s, {os.path.getsize(final) / 1e6:.1f} MB")
+
+    label = "बिहानका" if slot == "morning" else "साँझका"
+    title = f"{label} मुख्य समाचार | हाम्रो चितवन"
+    lines = "\n".join(f"• {s['headline']}" for s in stories)
+    caption = f"{title}\n\n{lines}\n\n#हाम्रो_चितवन #नेपाल #समाचार #ताजा_खबर"
+    if NO_POST:
+        log("NO_POST=1 - not uploading")
+        return
+    post_facebook(final, title, caption, next_slot_time(now_npt))
+
 
 if __name__ == "__main__":
     main()
