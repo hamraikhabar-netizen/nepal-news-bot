@@ -351,4 +351,274 @@ def sweep_image():
     sl = 220
 
     def band(x0, x1, col):
-        d.polygon([(x0 + sl, 0), (x
+        d.polygon([(x0 + sl, 0), (x1 + sl, 0), (x1, H), (x0, H)], fill=col)
+
+    band(0, 60, (255, 255, 255, 235))
+    band(60, 380, (10, 60, 215, 245))
+    band(380, 420, (255, 255, 255, 235))
+    band(420, 640, (226, 0, 27, 245))
+    band(640, 680, (255, 212, 0, 245))
+    return im
+
+
+def download_image(url):
+    try:
+        r = requests.get(url, headers=UA, timeout=30)
+        r.raise_for_status()
+        path = f"{WORK}/dl_{abs(hash(url))}.img"
+        open(path, "wb").write(r.content)
+        im = Image.open(path)
+        im.load()
+        if im.width < 480 or im.height < 270:
+            return None
+        return im.convert("RGB")
+    except Exception as ex:
+        log("image fail:", str(ex)[:80])
+        return None
+
+
+def og_image(link):
+    try:
+        r = requests.get(link, headers=UA, timeout=30)
+        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', r.text) or \
+            re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image', r.text)
+        return html.unescape(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def make_base_frame(im, path, logo):
+    if im is None:  # no photo: blue background with big logo
+        bg = Image.new("RGB", (W, H), (8, 20, 60))
+        d = ImageDraw.Draw(bg)
+        for y in range(H):
+            d.line([(0, y), (W, y)], fill=(8, 20 + int(40 * y / H), 60 + int(70 * y / H)))
+        if logo is not None:
+            lw = 1000
+            lh = int(logo.height * lw / logo.width)
+            bg = bg.convert("RGBA")
+            bg.alpha_composite(logo.resize((lw, lh), Image.LANCZOS), ((W - lw) // 2, (H - lh) // 2 - 60))
+            bg = bg.convert("RGB")
+        bg.save(path)
+        return
+    cw, ch = im.size
+    cx, cy = int(cw * IMG_CROP), int(ch * IMG_CROP)
+    im = im.crop((cx, cy, cw - cx, ch - cy))
+    ar = im.width / im.height
+    if 1.2 <= ar <= 2.2:
+        base = ImageOps.fit(im, (W, H), Image.LANCZOS, centering=(0.5, 0.4))
+    else:
+        base = ImageOps.fit(im, (W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(40))
+        base = Image.eval(base, lambda v: int(v * 0.55))
+        fg = ImageOps.contain(im, (W, int(H * 0.9)), Image.LANCZOS)
+        base.paste(fg, ((W - fg.width) // 2, (H - fg.height) // 2 - 30))
+    base.save(path, quality=95)
+
+
+# ------------------------------------------------------------------ audio
+async def _tts(text, out):
+    import edge_tts
+    await edge_tts.Communicate(text, VOICE, rate=VOICE_RATE).save(out)
+
+
+def tts(text, out):
+    for attempt in range(4):
+        try:
+            asyncio.run(_tts(text, out))
+            if os.path.getsize(out) > 2000:
+                return
+        except Exception as ex:
+            log(f"tts attempt {attempt + 1} failed: {ex}")
+        time.sleep(3 * (attempt + 1))
+    raise RuntimeError("TTS failed")
+
+
+def duration(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    return float(r.stdout.strip())
+
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        log(" ".join(cmd)[:400])
+        log(r.stderr[-1500:])
+        raise RuntimeError("ffmpeg failed")
+
+
+# ------------------------------------------------------------------ video
+def render_segment(i, base, bar_png, logo_png, dur):
+    out = f"{WORK}/seg_{i}.mp4"
+    frames = int(dur * FPS)
+    zin = 0.09 / frames
+    z = f"min(1+{zin:.7f}*on,1.09)" if i % 2 == 0 else f"max(1.09-{zin:.7f}*on,1)"
+    fc = (
+        f"[0:v]scale=2880:-1,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}[bg];"
+        f"[bg][1:v]overlay=x='-W*pow(1-min(t/0.45,1),2)':y=0:format=auto[b];"
+        f"[b][2:v]overlay=0:0:format=auto,format=yuv420p[v]"
+    )
+    run(["ffmpeg", "-y", "-i", base,
+         "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", bar_png,
+         "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", logo_png,
+         "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}", "-r", str(FPS),
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", out])
+    return out
+
+
+def build_video(segs, durs):
+    inputs = []
+    for s in segs:
+        inputs += ["-i", s]
+    sweep_path = f"{WORK}/sweep.png"
+    sweep_image().save(sweep_path)
+    inputs += ["-loop", "1", "-framerate", str(FPS), "-i", sweep_path]
+    sw = len(segs)
+    fc, prev, length = "", "[0:v]", durs[0]
+    offs = []
+    for k in range(1, len(segs)):
+        off = length - TRANS_SEC
+        offs.append(off)
+        tr = TRANSITIONS[(k - 1) % len(TRANSITIONS)]
+        fc += f"{prev}[{k}:v]xfade=transition={tr}:duration={TRANS_SEC}:offset={off:.3f}[x{k}];"
+        prev = f"[x{k}]"
+        length = length + durs[k] - TRANS_SEC
+    for j, off in enumerate(offs):  # branded sweep panel over every transition
+        fc += (f"{prev}[{sw}:v]overlay=x='W-(W+w)*(t-{off:.3f})/{TRANS_SEC + 0.1:.3f}':y=0:"
+               f"enable='between(t,{off:.3f},{off + TRANS_SEC + 0.1:.3f})':format=auto[s{j}];")
+        prev = f"[s{j}]"
+    fc += f"{prev}format=yuv420p[vout]"
+    out = f"{WORK}/video_only.mp4"
+    run(["ffmpeg", "-y", *inputs, "-filter_complex", fc, "-map", "[vout]", "-t", f"{length:.3f}", "-r", str(FPS),
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", out])
+    return out, length
+
+
+def mix_audio(narr, durs, total):
+    starts = [0.0]
+    for k in range(1, len(durs)):
+        starts.append(starts[-1] + durs[k - 1] - TRANS_SEC)
+    music = next((p for p in glob.glob("*.mp3") if "whoosh" not in p.lower()), None)
+    whoosh = next((p for p in glob.glob("*.mp3") if "whoosh" in p.lower()), None)
+    inputs, parts, labels, idx = [], [], [], 0
+    for k, a in enumerate(narr):
+        inputs += ["-i", a]
+        ms = int((starts[k] + 0.3) * 1000)
+        parts.append(f"[{idx}:a]aresample=44100,adelay={ms}|{ms},volume=1.6[n{k}]")
+        labels.append(f"[n{k}]")
+        idx += 1
+    if whoosh:
+        for k in range(1, len(durs)):
+            inputs += ["-i", whoosh]
+            ms = int(max(0, starts[k] - 0.1) * 1000)
+            parts.append(f"[{idx}:a]aresample=44100,atrim=0:1.2,adelay={ms}|{ms},volume={WHOOSH_VOL}[w{k}]")
+            labels.append(f"[w{k}]")
+            idx += 1
+    if music:
+        inputs += ["-stream_loop", "-1", "-i", music]
+        parts.append(f"[{idx}:a]aresample=44100,volume={MUSIC_VOL},atrim=0:{total:.2f},"
+                     f"afade=t=out:st={max(0, total - 2.5):.2f}:d=2.5[m]")
+        labels.append("[m]")
+    mix = "".join(labels) + f"amix=inputs={len(labels)}:normalize=0:duration=longest,atrim=0:{total:.2f}[a]"
+    out = f"{WORK}/audio.m4a"
+    run(["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(parts) + ";" + mix, "-map", "[a]",
+         "-c:a", "aac", "-b:a", "160k", out])
+    return out
+
+
+# ------------------------------------------------------------------ facebook
+def next_slot_time(now_npt):
+    for h in (7, 19):
+        t = now_npt.replace(hour=h, minute=0, second=0, microsecond=0)
+        if t > now_npt:
+            return t
+    return (now_npt + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+
+
+def post_facebook(video, title, caption, publish_at_npt):
+    if not (FB_PAGE_ID and FB_TOKEN):
+        log("FB secrets missing - skipping post")
+        return
+    url = f"https://graph-video.facebook.com/{FB_VERSION}/{FB_PAGE_ID}/videos"
+    secs = (publish_at_npt - datetime.now(NPT)).total_seconds()
+    data = {"access_token": FB_TOKEN, "title": title, "description": caption}
+    scheduled = secs >= 11 * 60
+    if scheduled:
+        data.update({"published": "false", "scheduled_publish_time": str(int(publish_at_npt.timestamp()))})
+        log(f"scheduling for {publish_at_npt:%Y-%m-%d %H:%M} NPT")
+    else:
+        log("too close to publish time - posting now")
+    for attempt in (1, 2):
+        with open(video, "rb") as f:
+            r = requests.post(url, data=data, files={"source": f}, timeout=1800)
+        log("facebook:", r.status_code, r.text[:300])
+        if r.ok:
+            return
+        if scheduled and attempt == 1:  # scheduling rejected -> publish now
+            data.pop("published", None)
+            data.pop("scheduled_publish_time", None)
+            scheduled = False
+            continue
+        break
+    raise RuntimeError("Facebook upload failed")
+
+
+# ------------------------------------------------------------------ main
+def main():
+    now_utc = datetime.now(timezone.utc)
+    now_npt = now_utc.astimezone(NPT)
+    slot = SLOT_OVERRIDE or ("morning" if now_npt.hour < 12 else "evening")
+    log(f"now {now_npt:%Y-%m-%d %H:%M} NPT  slot={slot}")
+
+    stories = pick_stories(fetch_news(now_utc), now_utc)
+    log(f"picked {len(stories)} stories")
+    if len(stories) < 3:
+        log("Too few stories found - stopping (nothing posted).")
+        sys.exit(0)
+    write_scripts(stories)
+
+    fontpath = find_font("ExtraBold")
+    logo = load_logo()
+    logo_png = f"{WORK}/logo_overlay.png"
+    logo_overlay(logo).save(logo_png)
+
+    label = "बिहानका" if slot == "morning" else "साँझका"
+
+    segs, durs, narr = [], [], []
+    for i, s in enumerate(stories):
+        log(f"[{i + 1}/{len(stories)}] {s['cat']:8s} {s['headline']}")
+        im = download_image(s["img"]) if s["img"] else None
+        if im is None:
+            u = og_image(s["link"])
+            im = download_image(u) if u else None
+        base = f"{WORK}/base_{i}.jpg"
+        make_base_frame(im, base, logo)
+        bar_png = f"{WORK}/bar_{i}.png"
+        bar_image(s["headline"], fontpath).save(bar_png)
+        mp3 = f"{WORK}/n_{i}.mp3"
+        tts(s["script"], mp3)  # anchor starts the news directly: no headline, date or place read out
+        nl = duration(mp3)
+        last = i == len(stories) - 1
+        d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
+        segs.append(render_segment(i, base, bar_png, logo_png, d))
+        durs.append(d)
+        narr.append(mp3)
+
+    video, total = build_video(segs, durs)
+    audio = mix_audio(narr, durs, total)
+    final = f"{WORK}/final.mp4"
+    run(["ffmpeg", "-y", "-i", video, "-i", audio, "-c:v", "copy", "-c:a", "copy", "-shortest",
+         "-movflags", "+faststart", final])
+    log(f"video ready: {total:.0f}s, {os.path.getsize(final) / 1e6:.1f} MB")
+
+    title = f"{label} मुख्य समाचार | हाम्रो चितवन"
+    lines = "\n".join(f"• {s['headline']}" for s in stories)
+    caption = f"{title}\n\n{lines}\n\n#हाम्रो_चितवन #नेपाल #समाचार #ताजा_खबर"
+    if NO_POST:
+        log("NO_POST=1 - not uploading")
+        return
+    post_facebook(final, title, caption, next_slot_time(now_npt))
+
+
+if __name__ == "__main__":
+    main()
