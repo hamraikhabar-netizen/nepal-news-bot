@@ -201,31 +201,48 @@ def pick_stories(items, now_utc):
 
 
 # ------------------------------------------------------------------ text (Gemini optional)
-def short_headline(t, limit=34):
-    parts = [p.strip() for p in re.split(r"[,:–—|]", t) if p.strip()]
-    h = parts[0] if parts and len(parts[0]) >= 12 else t
-    if len(h) > limit:
-        h = h[:limit].rsplit(" ", 1)[0]
-    return h
+PLACE_RE = re.compile(r"^\s*[\u0900-\u097F]{3,15}(?:\s*,\s*[\u0900-\u097F]+\s*[\u0966-\u096F\d]*\s*(?:गते)?)?\s*(?:।|–|—|:|-)\s*")
+
+
+def strip_dateline(t):
+    """Remove leading 'काठमाडौं,' / 'काठमाडौं, मंसिर १७ –' datelines so the anchor never reads them."""
+    t = clean(t)
+    t2 = PLACE_RE.sub("", t, count=1)
+    return t2 if len(t2) > 20 else t
+
+
+def short_headline(t, limit=60):
+    """Fallback (no Gemini): keep headline complete. Use first full clause only if title is too long."""
+    t = clean(t)
+    if len(t) <= limit:
+        return t
+    for p in re.split(r"[,:–—|]", t):
+        p = p.strip()
+        if 18 <= len(p) <= limit:
+            return p
+    return t[:limit].rsplit(" ", 1)[0]
 
 
 def fallback_text(it):
-    sents = [x for x in re.split(r"(?<=[।?!])\s+", it["summary"]) if x]
-    body = " ".join(sents[:2]) or it["title"]
-    return short_headline(it["title"]), " ".join(body.split()[:40])
+    summ = strip_dateline(it["summary"])
+    sents = [x for x in re.split(r"(?<=[।?!])\s+", summ) if x]
+    body = " ".join(sents[:3]) or clean(it["title"])
+    return short_headline(it["title"]), " ".join(body.split()[:55])
 
 
 def write_scripts(stories):
     if GEMINI_KEY:
         prompt = (
             "तिमी नेपाली टेलिभिजनका समाचार वाचक हौ। तलका समाचारहरूको लागि प्रत्येकको 'headline' र 'script' लेख।\n"
-            "नियम: शुद्ध औपचारिक नेपाली। headline छोटो र मिठो, एक लाइनमा अट्ने, ३२ अक्षरभन्दा छोटो। "
-            "script मा headline दोहोर्याउन हुँदैन; २ वाक्य, २५-३५ शब्द, तथ्य मात्र, नयाँ तथ्य नथप। "
-            "फोटो/स्रोतको नाम नलेख। "
+            "नियम: शुद्ध औपचारिक नेपाली। "
+            "headline: एक लाइनमा अट्ने ४०-५० अक्षरको पूर्ण वाक्यांश, क्रियापद/निष्कर्षसहित, पढ्दा आफैँ पूरा अर्थ बुझिने; "
+            "बीचमै कटेको वा अधुरो नहोस्, '...' नलेख। "
+            "script: सिधै समाचारबाट सुरु गर; शीर्षक दोहोर्याउन हुँदैन; ठाउँ वा मिति (काठमाडौं, मंसिर १७ आदि) सुरुमा नलेख; "
+            "३ वाक्य, ४०-५५ शब्द, तथ्य मात्र, नयाँ तथ्य नथप; फोटो/स्रोतको नाम नलेख। "
             "केवल JSON array फर्कार: [{\"headline\":\"..\",\"script\":\"..\"}, ...] उही क्रममा।\n\n"
         )
         for i, s in enumerate(stories, 1):
-            prompt += f"{i}. शीर्षक: {s['title']}\n   विवरण: {s['summary'][:450]}\n"
+            prompt += f"{i}. शीर्षक: {s['title']}\n   विवरण: {s['summary'][:600]}\n"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
         body = {"contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
@@ -238,8 +255,9 @@ def write_scripts(stories):
                 if len(arr) == len(stories):
                     for s, a in zip(stories, arr):
                         fh, fs = fallback_text(s)
-                        s["headline"] = clean(a.get("headline", "")) or fh
-                        s["script"] = clean(a.get("script", "")) or fs
+                        h = clean(a.get("headline", "")).rstrip("….")
+                        s["headline"] = h if 8 <= len(h) <= 62 else fh
+                        s["script"] = strip_dateline(a.get("script", "")) if a.get("script") else fs
                     log("gemini ok")
                     return
                 log("gemini wrong count, retry")
@@ -249,21 +267,6 @@ def write_scripts(stories):
     log("using plain RSS text (no Gemini)")
     for s in stories:
         s["headline"], s["script"] = fallback_text(s)
-
-
-BS_MONTHS = ["बैशाख", "जेठ", "असार", "श्रावण", "भदौ", "असोज", "कार्तिक", "मंसिर", "पुष", "माघ", "फागुन", "चैत"]
-DIGITS = str.maketrans("0123456789", "०१२३४५६७८९")
-
-
-def bs_date_text(now_npt):
-    """Nepali (BS) date like '२०८३ साल मंसिर १७ गते'. Needs pip package nepali-datetime."""
-    try:
-        import nepali_datetime
-        d = nepali_datetime.date.from_datetime_date(now_npt.date())
-        return f"{str(d.year).translate(DIGITS)} साल {BS_MONTHS[d.month - 1]} {str(d.day).translate(DIGITS)} गते"
-    except Exception as ex:
-        log("BS date failed:", ex)
-        return ""
 
 
 # ------------------------------------------------------------------ graphics
@@ -302,7 +305,7 @@ def logo_overlay(logo, width=380):
     return canvas
 
 
-def fit_text(draw, text, fontpath, max_w, start=54, minimum=32):
+def fit_text(draw, text, fontpath, max_w, start=52, minimum=28):
     size = start
     while size >= minimum:
         f = ImageFont.truetype(fontpath, size)
@@ -348,290 +351,4 @@ def sweep_image():
     sl = 220
 
     def band(x0, x1, col):
-        d.polygon([(x0 + sl, 0), (x1 + sl, 0), (x1, H), (x0, H)], fill=col)
-
-    band(0, 60, (255, 255, 255, 235))
-    band(60, 380, (10, 60, 215, 245))
-    band(380, 420, (255, 255, 255, 235))
-    band(420, 640, (226, 0, 27, 245))
-    band(640, 680, (255, 212, 0, 245))
-    return im
-
-
-def download_image(url):
-    try:
-        r = requests.get(url, headers=UA, timeout=30)
-        r.raise_for_status()
-        path = f"{WORK}/dl_{abs(hash(url))}.img"
-        open(path, "wb").write(r.content)
-        im = Image.open(path)
-        im.load()
-        if im.width < 480 or im.height < 270:
-            return None
-        return im.convert("RGB")
-    except Exception as ex:
-        log("image fail:", str(ex)[:80])
-        return None
-
-
-def og_image(link):
-    try:
-        r = requests.get(link, headers=UA, timeout=30)
-        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', r.text) or \
-            re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image', r.text)
-        return html.unescape(m.group(1)) if m else None
-    except Exception:
-        return None
-
-
-def make_base_frame(im, path, logo):
-    if im is None:  # no photo (or intro): blue background with big logo
-        bg = Image.new("RGB", (W, H), (8, 20, 60))
-        d = ImageDraw.Draw(bg)
-        for y in range(H):
-            d.line([(0, y), (W, y)], fill=(8, 20 + int(40 * y / H), 60 + int(70 * y / H)))
-        if logo is not None:
-            lw = 1000
-            lh = int(logo.height * lw / logo.width)
-            bg = bg.convert("RGBA")
-            bg.alpha_composite(logo.resize((lw, lh), Image.LANCZOS), ((W - lw) // 2, (H - lh) // 2 - 60))
-            bg = bg.convert("RGB")
-        bg.save(path)
-        return
-    cw, ch = im.size
-    cx, cy = int(cw * IMG_CROP), int(ch * IMG_CROP)
-    im = im.crop((cx, cy, cw - cx, ch - cy))
-    ar = im.width / im.height
-    if 1.2 <= ar <= 2.2:
-        base = ImageOps.fit(im, (W, H), Image.LANCZOS, centering=(0.5, 0.4))
-    else:
-        base = ImageOps.fit(im, (W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(40))
-        base = Image.eval(base, lambda v: int(v * 0.55))
-        fg = ImageOps.contain(im, (W, int(H * 0.9)), Image.LANCZOS)
-        base.paste(fg, ((W - fg.width) // 2, (H - fg.height) // 2 - 30))
-    base.save(path, quality=95)
-
-
-# ------------------------------------------------------------------ audio
-async def _tts(text, out):
-    import edge_tts
-    await edge_tts.Communicate(text, VOICE, rate=VOICE_RATE).save(out)
-
-
-def tts(text, out):
-    for attempt in range(4):
-        try:
-            asyncio.run(_tts(text, out))
-            if os.path.getsize(out) > 2000:
-                return
-        except Exception as ex:
-            log(f"tts attempt {attempt + 1} failed: {ex}")
-        time.sleep(3 * (attempt + 1))
-    raise RuntimeError("TTS failed")
-
-
-def duration(path):
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-                       capture_output=True, text=True)
-    return float(r.stdout.strip())
-
-
-def run(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        log(" ".join(cmd)[:400])
-        log(r.stderr[-1500:])
-        raise RuntimeError("ffmpeg failed")
-
-
-# ------------------------------------------------------------------ video
-def render_segment(i, base, bar_png, logo_png, dur):
-    out = f"{WORK}/seg_{i}.mp4"
-    frames = int(dur * FPS)
-    zin = 0.09 / frames
-    z = f"min(1+{zin:.7f}*on,1.09)" if i % 2 == 0 else f"max(1.09-{zin:.7f}*on,1)"
-    fc = (
-        f"[0:v]scale=2880:-1,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}[bg];"
-        f"[bg][1:v]overlay=x='-W*pow(1-min(t/0.45,1),2)':y=0:format=auto[b];"
-        f"[b][2:v]overlay=0:0:format=auto,format=yuv420p[v]"
-    )
-    run(["ffmpeg", "-y", "-i", base,
-         "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", bar_png,
-         "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", logo_png,
-         "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.3f}", "-r", str(FPS),
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", out])
-    return out
-
-
-def build_video(segs, durs):
-    inputs = []
-    for s in segs:
-        inputs += ["-i", s]
-    sweep_path = f"{WORK}/sweep.png"
-    sweep_image().save(sweep_path)
-    inputs += ["-loop", "1", "-framerate", str(FPS), "-i", sweep_path]
-    sw = len(segs)
-    fc, prev, length = "", "[0:v]", durs[0]
-    offs = []
-    for k in range(1, len(segs)):
-        off = length - TRANS_SEC
-        offs.append(off)
-        tr = TRANSITIONS[(k - 1) % len(TRANSITIONS)]
-        fc += f"{prev}[{k}:v]xfade=transition={tr}:duration={TRANS_SEC}:offset={off:.3f}[x{k}];"
-        prev = f"[x{k}]"
-        length = length + durs[k] - TRANS_SEC
-    for j, off in enumerate(offs):  # branded sweep panel over every transition
-        fc += (f"{prev}[{sw}:v]overlay=x='W-(W+w)*(t-{off:.3f})/{TRANS_SEC + 0.1:.3f}':y=0:"
-               f"enable='between(t,{off:.3f},{off + TRANS_SEC + 0.1:.3f})':format=auto[s{j}];")
-        prev = f"[s{j}]"
-    fc += f"{prev}format=yuv420p[vout]"
-    out = f"{WORK}/video_only.mp4"
-    run(["ffmpeg", "-y", *inputs, "-filter_complex", fc, "-map", "[vout]", "-t", f"{length:.3f}", "-r", str(FPS),
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", out])
-    return out, length
-
-
-def mix_audio(narr, durs, total):
-    starts = [0.0]
-    for k in range(1, len(durs)):
-        starts.append(starts[-1] + durs[k - 1] - TRANS_SEC)
-    music = next((p for p in glob.glob("*.mp3") if "whoosh" not in p.lower()), None)
-    whoosh = next((p for p in glob.glob("*.mp3") if "whoosh" in p.lower()), None)
-    inputs, parts, labels, idx = [], [], [], 0
-    for k, a in enumerate(narr):
-        inputs += ["-i", a]
-        ms = int((starts[k] + 0.3) * 1000)
-        parts.append(f"[{idx}:a]aresample=44100,adelay={ms}|{ms},volume=1.6[n{k}]")
-        labels.append(f"[n{k}]")
-        idx += 1
-    if whoosh:
-        for k in range(1, len(durs)):
-            inputs += ["-i", whoosh]
-            ms = int(max(0, starts[k] - 0.1) * 1000)
-            parts.append(f"[{idx}:a]aresample=44100,atrim=0:1.2,adelay={ms}|{ms},volume={WHOOSH_VOL}[w{k}]")
-            labels.append(f"[w{k}]")
-            idx += 1
-    if music:
-        inputs += ["-stream_loop", "-1", "-i", music]
-        parts.append(f"[{idx}:a]aresample=44100,volume={MUSIC_VOL},atrim=0:{total:.2f},"
-                     f"afade=t=out:st={max(0, total - 2.5):.2f}:d=2.5[m]")
-        labels.append("[m]")
-    mix = "".join(labels) + f"amix=inputs={len(labels)}:normalize=0:duration=longest,atrim=0:{total:.2f}[a]"
-    out = f"{WORK}/audio.m4a"
-    run(["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(parts) + ";" + mix, "-map", "[a]",
-         "-c:a", "aac", "-b:a", "160k", out])
-    return out
-
-
-# ------------------------------------------------------------------ facebook
-def next_slot_time(now_npt):
-    for h in (7, 19):
-        t = now_npt.replace(hour=h, minute=0, second=0, microsecond=0)
-        if t > now_npt:
-            return t
-    return (now_npt + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
-
-
-def post_facebook(video, title, caption, publish_at_npt):
-    if not (FB_PAGE_ID and FB_TOKEN):
-        log("FB secrets missing - skipping post")
-        return
-    url = f"https://graph-video.facebook.com/{FB_VERSION}/{FB_PAGE_ID}/videos"
-    secs = (publish_at_npt - datetime.now(NPT)).total_seconds()
-    data = {"access_token": FB_TOKEN, "title": title, "description": caption}
-    scheduled = secs >= 11 * 60
-    if scheduled:
-        data.update({"published": "false", "scheduled_publish_time": str(int(publish_at_npt.timestamp()))})
-        log(f"scheduling for {publish_at_npt:%Y-%m-%d %H:%M} NPT")
-    else:
-        log("too close to publish time - posting now")
-    for attempt in (1, 2):
-        with open(video, "rb") as f:
-            r = requests.post(url, data=data, files={"source": f}, timeout=1800)
-        log("facebook:", r.status_code, r.text[:300])
-        if r.ok:
-            return
-        if scheduled and attempt == 1:  # scheduling rejected -> publish now
-            data.pop("published", None)
-            data.pop("scheduled_publish_time", None)
-            scheduled = False
-            continue
-        break
-    raise RuntimeError("Facebook upload failed")
-
-
-# ------------------------------------------------------------------ main
-def main():
-    now_utc = datetime.now(timezone.utc)
-    now_npt = now_utc.astimezone(NPT)
-    slot = SLOT_OVERRIDE or ("morning" if now_npt.hour < 12 else "evening")
-    log(f"now {now_npt:%Y-%m-%d %H:%M} NPT  slot={slot}")
-
-    stories = pick_stories(fetch_news(now_utc), now_utc)
-    log(f"picked {len(stories)} stories")
-    if len(stories) < 3:
-        log("Too few stories found - stopping (nothing posted).")
-        sys.exit(0)
-    write_scripts(stories)
-
-    fontpath = find_font("ExtraBold")
-    logo = load_logo()
-    logo_png = f"{WORK}/logo_overlay.png"
-    logo_overlay(logo).save(logo_png)
-
-    label = "बिहानका" if slot == "morning" else "साँझका"
-    date_txt = bs_date_text(now_npt)
-    intro = {
-        "cat": "intro", "img": None, "link": "",
-        "headline": (f"{date_txt} | " if date_txt else "") + f"{label} मुख्य समाचार",
-        "script": ("नमस्कार, हाम्रो चितवनमा तपाईंलाई स्वागत छ। "
-                   + (f"आज {date_txt}। " if date_txt else "") + f"{label} मुख्य समाचारहरू सुन्नुहोस्।"),
-    }
-    stories[-1]["script"] += " यस्तै ताजा समाचारका लागि हाम्रो चितवनसँगै रहनुहोस्।"
-    all_items = [intro] + stories
-    empty_logo_png = f"{WORK}/empty.png"
-    Image.new("RGBA", (W, H), (0, 0, 0, 0)).save(empty_logo_png)
-
-    segs, durs, narr = [], [], []
-    for i, s in enumerate(all_items):
-        log(f"[{i}/{len(stories)}] {s['cat']:8s} {s['headline']}")
-        is_intro = s["cat"] == "intro"
-        im = None
-        if not is_intro:
-            im = download_image(s["img"]) if s["img"] else None
-            if im is None:
-                u = og_image(s["link"])
-                im = download_image(u) if u else None
-        base = f"{WORK}/base_{i}.jpg"
-        make_base_frame(im, base, logo)
-        bar_png = f"{WORK}/bar_{i}.png"
-        bar_image(s["headline"], fontpath).save(bar_png)
-        mp3 = f"{WORK}/n_{i}.mp3"
-        # anchor reads the headline first, then the news, all in one continuous flow
-        spoken = s["script"] if is_intro else f"{s['headline']}। {s['script']}"
-        tts(spoken, mp3)
-        nl = duration(mp3)
-        last = i == len(all_items) - 1
-        d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
-        segs.append(render_segment(i, base, bar_png, empty_logo_png if is_intro else logo_png, d))
-        durs.append(d)
-        narr.append(mp3)
-
-    video, total = build_video(segs, durs)
-    audio = mix_audio(narr, durs, total)
-    final = f"{WORK}/final.mp4"
-    run(["ffmpeg", "-y", "-i", video, "-i", audio, "-c:v", "copy", "-c:a", "copy", "-shortest",
-         "-movflags", "+faststart", final])
-    log(f"video ready: {total:.0f}s, {os.path.getsize(final) / 1e6:.1f} MB")
-
-    title = f"{label} मुख्य समाचार | हाम्रो चितवन"
-    lines = "\n".join(f"• {s['headline']}" for s in stories)
-    caption = f"{title}\n\n{lines}\n\n#हाम्रो_चितवन #नेपाल #समाचार #ताजा_खबर"
-    if NO_POST:
-        log("NO_POST=1 - not uploading")
-        return
-    post_facebook(final, title, caption, next_slot_time(now_npt))
-
-
-if __name__ == "__main__":
-    main()
+        d.polygon([(x0 + sl, 0), (x
