@@ -135,9 +135,8 @@ def fetch_news(now_utc):
 FEATURE_RE = re.compile(r"कसरी|फोटो फिचर|तस्बिरमा|भिडियो|सुन्नुहोस्|हेर्नुहोस्|राशिफल|संस्मरण|अन्तर्वार्ता|सम्पादकीय|टिप्स|जान्नुहोस्|रोचक|कथा|उपाय")
 
 
-def classify(it, relaxed=False):
-    """Only main news: politics, accident, international, sports. Features/lifestyle/opinion are dropped.
-    relaxed=True also counts keywords found in the first part of the summary (used only to fill up to 10 stories)."""
+def classify(it):
+    """Only main news: politics, accident, international, sports. Features/lifestyle/opinion are dropped."""
     if FEATURE_RE.search(it["title"]):
         return None
     tagtxt = " ".join(it["tags"])
@@ -146,9 +145,7 @@ def classify(it, relaxed=False):
     for k, v in TAG_MAP.items():
         if k in tagtxt:
             return v
-    summ = it["summary"][:300]
-    scores = {cat: sum(2 if w in it["title"] else (1 if relaxed and w in summ else 0) for w in words)
-              for cat, words in KW.items()}
+    scores = {cat: sum(2 for w in words if w in it["title"]) for cat, words in KW.items()}  # keyword must be in title
     best = max(scores.values())
     if best == 0:
         return None
@@ -160,14 +157,7 @@ def classify(it, relaxed=False):
 def pick_stories(items, now_utc):
     for it in items:
         it["cat"] = classify(it)
-        it["relaxed"] = False
         it["tok"] = tokens(it["title"])
-    if sum(1 for i in items if i["cat"]) < MAX_STORIES + 3:   # not enough main news -> relax to reach 10
-        for it in items:
-            if not it["cat"]:
-                c = classify(it, relaxed=True)
-                if c:
-                    it["cat"], it["relaxed"] = c, True
     items = [i for i in items if i["cat"] and i["title"]]
 
     items.sort(key=lambda i: (i["img"] is None, -i["time"].timestamp()))
@@ -188,8 +178,6 @@ def pick_stories(items, now_utc):
         s += 1.0 if it["img"] else 0
         age = (now_utc - it["time"]).total_seconds() / 3600
         s += max(0, 1 - age / HOURS)
-        if it["relaxed"]:
-            s -= 2
         it["score"] = s
     items.sort(key=lambda i: -i["score"])
     final = []
@@ -372,62 +360,33 @@ def find_font(weight="ExtraBold"):
     return dst
 
 
-def find_logo_path():
-    """LOGO_FILE env > file with 'new' in its name > Logo.png > any other *logo*.png"""
-    forced = env("LOGO_FILE")
-    if forced and os.path.exists(forced):
-        return forced
-    cands = [p for p in glob.glob("**/*", recursive=True)
-             if p.lower().endswith((".png", ".webp")) and "logo" in os.path.basename(p).lower()
-             and not p.startswith(WORK) and "/." not in p]
-    if not cands:
-        return None
-    cands.sort(key=lambda p: (0 if "new" in os.path.basename(p).lower() else 1,
-                              0 if os.path.basename(p).lower() == "logo.png" else 1, p))
-    return cands[0]
-
-
 def load_logo():
-    path = find_logo_path()
+    path = next((p for p in ["Logo.png", "logo.png", "LOGO.png"] if os.path.exists(p)), None)
     if not path:
-        log("no logo file found (name must contain 'logo', e.g. Logo.png)")
         return None
-    log("logo file:", path)
-    import numpy as np
     im = Image.open(path).convert("RGBA")
-    arr = np.asarray(im).astype("float32")
-    if arr[..., 3].min() >= 250:  # opaque: remove a plain background (black / white / any single colour)
-        k = max(2, min(im.width, im.height) // 40)
-        corners = [arr[:k, :k, :3], arr[:k, -k:, :3], arr[-k:, :k, :3], arr[-k:, -k:, :3]]
-        means = [c.reshape(-1, 3).mean(axis=0) for c in corners]
-        bg = np.mean(means, axis=0)
-        if max(np.abs(m - bg).max() for m in means) < 30:  # corners agree -> plain background
-            dist = np.abs(arr[..., :3] - bg).max(axis=2)
-            arr[..., 3] = np.clip((dist - 14) * 6, 0, 255)
-            im = Image.fromarray(arr.astype("uint8"), "RGBA")
+    if im.getchannel("A").getextrema()[0] == 255:  # no transparency: make black background transparent
+        import numpy as np
+        a = np.asarray(im.convert("RGB")).max(axis=2).astype("float32")
+        im.putalpha(Image.fromarray(np.clip((a - 12) * 6, 0, 255).astype("uint8")))
     bbox = im.getbbox()
     return im.crop(bbox) if bbox else im
 
 
-def fit_logo(logo, max_w, max_h):
-    r = min(max_w / logo.width, max_h / logo.height)
-    return logo.resize((max(1, int(logo.width * r)), max(1, int(logo.height * r))), Image.LANCZOS)
-
-
-def logo_overlay(logo, max_w=420, max_h=170):
+def logo_overlay(logo, width=380):
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     if logo is not None:
-        lg = fit_logo(logo, max_w, max_h)
-        canvas.alpha_composite(lg, (W - lg.width - 40, 28))
+        h = int(logo.height * width / logo.width)
+        canvas.alpha_composite(logo.resize((width, h), Image.LANCZOS), (W - width - 40, 28))
     return canvas
 
 
-BAR = dict(x0=260, x1=1660, y0=925, y1=1050, panel=260)
+BAR = dict(x0=130, x1=1790, y0=925, y1=1050, panel=290)
 CHEV_FRAMES = 24
 PALETTE = [(226, 28, 36), (247, 148, 29), (255, 212, 0)]
 
 
-def fit_text(draw, text, fontpath, max_w, start=66, minimum=36):
+def fit_text(draw, text, fontpath, max_w, start=70, minimum=38):
     size = start
     while size >= minimum:
         f = ImageFont.truetype(fontpath, size)
@@ -441,7 +400,7 @@ def fit_text(draw, text, fontpath, max_w, start=66, minimum=36):
 
 
 def bar_image(headline, fontpath):
-    """Headline bar + white panel (chevrons are animated separately)."""
+    """Big red headline bar + white panel (chevrons are animated separately)."""
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     x0, x1, y0, y1, pw = BAR["x0"], BAR["x1"], BAR["y0"], BAR["y1"], BAR["panel"]
     bh = y1 - y0
@@ -453,8 +412,8 @@ def bar_image(headline, fontpath):
     img.paste(grad, (x0, y0))
     d = ImageDraw.Draw(img)
     d.rectangle([x0, y0, x1, y0 + 4], fill=(255, 255, 255, 90))  # thin highlight
-    d.polygon([(x0, y0), (x0 + pw, y0), (x0 + pw - 46, y1), (x0, y1)], fill=(244, 240, 236, 255))
-    tx0, tx1 = x0 + pw + 20, x1 - 22
+    d.polygon([(x0, y0), (x0 + pw, y0), (x0 + pw - 50, y1), (x0, y1)], fill=(244, 240, 236, 255))
+    tx0, tx1 = x0 + pw + 25, x1 - 25
     f, text = fit_text(d, headline, fontpath, tx1 - tx0 - 10)
     tw = d.textlength(text, font=f)
     tx, ty = tx0 + (tx1 - tx0 - tw) / 2, y0 + bh / 2
@@ -478,7 +437,7 @@ def make_chevron_frames():
             u = i * 0.75 + fr / CHEV_FRAMES * 3
             k = int(u) % 3
             col = _mix(PALETTE[k], PALETTE[(k + 1) % 3], u - int(u))
-            ox = x0 + 36 + i * 62
+            ox = x0 + 44 + i * 66
             t, dep = 36, 36
             d.polygon([(ox, y0 + 28), (ox + t, y0 + 28), (ox + t + dep, ymid), (ox + t, y1 - 28),
                        (ox, y1 - 28), (ox + dep, ymid)], fill=col + (255,))
@@ -581,9 +540,10 @@ def make_base_frame(im, path, logo):
         for y in range(H):
             d.line([(0, y), (W, y)], fill=(8, 20 + int(40 * y / H), 60 + int(70 * y / H)))
         if logo is not None:
-            lg = fit_logo(logo, 1000, 420)
+            lw = 1000
+            lh = int(logo.height * lw / logo.width)
             bg = bg.convert("RGBA")
-            bg.alpha_composite(lg, ((W - lg.width) // 2, (H - lg.height) // 2 - 60))
+            bg.alpha_composite(logo.resize((lw, lh), Image.LANCZOS), ((W - lw) // 2, (H - lh) // 2 - 60))
             bg = bg.convert("RGB")
         bg.save(path)
         return
@@ -791,7 +751,7 @@ def main():
 
     # 1) collect last-10-hours main news first
     stories = pick_stories(fetch_news(now_utc), now_utc)
-    log(f"picked {len(stories)} stories (target {MAX_STORIES}, last {HOURS:g} hours)")
+    log(f"picked {len(stories)} stories")
     if len(stories) < 3:
         log("Too few stories found - stopping (nothing posted).")
         sys.exit(0)
