@@ -637,21 +637,34 @@ def make_base_frame(im, path, logo):
 # ------------------------------------------------------------------ audio
 async def _tts(text, out):
     import edge_tts
-    await edge_tts.Communicate(text, VOICE, rate=VOICE_RATE).save(out)
+    await edge_tts.Communicate(
+        text,
+        VOICE,
+        rate=VOICE_RATE
+    ).save(out)
 
 
 def tts(text, out):
-    """Fallback voice (free edge-tts)."""
+    """Edge TTS with clean retries and audio validation."""
+
     for attempt in range(4):
         try:
+            if os.path.exists(out):
+                os.remove(out)
+
             asyncio.run(_tts(text, out))
-            if os.path.getsize(out) > 2000:
+
+            if os.path.isfile(out) and os.path.getsize(out) > 2000:
                 return
+
+            log("Edge TTS returned empty audio")
+
         except Exception as ex:
             log(f"tts attempt {attempt + 1} failed: {ex}")
-        time.sleep(3 * (attempt + 1))
-    raise RuntimeError("TTS failed")
 
+        time.sleep(3 * (attempt + 1))
+
+    raise RuntimeError("Edge TTS failed after 4 attempts")
 
 class QuotaError(Exception):
     pass
@@ -729,23 +742,231 @@ POLISH = ("silenceremove=start_periods=1:start_duration=0:start_threshold=-42dB:
           "silenceremove=start_periods=1:start_duration=0:start_threshold=-42dB:start_silence=0.06,areverse,"
           "loudnorm=I=-16:TP=-1.5:LRA=11")
 
-
 def polish(src, dst, a=None, b=None):
-    """Cut [a,b], trim silence at both ends (continuous reading) and even out the loudness."""
+    """Safely extract an audio segment and normalize it."""
     cmd = ["ffmpeg", "-y"]
-    if a is not None:   # seek BEFORE -i, so the silence trimming only sees this story
-        cmd += ["-ss", f"{a:.3f}", "-to", f"{b:.3f}"]
-    run(cmd + ["-i", src, "-af", POLISH, "-ar", "24000", "-ac", "1", dst])
+
+    if a is not None and b is not None:
+        start = max(0.0, float(a))
+        end = max(start, float(b))
+        length = end - start
+
+        if length < 0.25:
+            raise RuntimeError(
+                f"Invalid audio segment: start={start:.3f}, end={end:.3f}"
+            )
+
+        cmd += ["-ss", f"{start:.3f}", "-i", src,
+                "-t", f"{length:.3f}"]
+    else:
+        cmd += ["-i", src]
+
+    run(cmd + [
+        "-af", POLISH,
+        "-ar", "24000",
+        "-ac", "1",
+        dst
+    ])
+
+    if not os.path.exists(dst) or os.path.getsize(dst) < 1000:
+        raise RuntimeError("Audio segment is empty")
+
     return dst
 
 
-def silences(path, noise="-34dB", d=0.45):
-    r = subprocess.run(["ffmpeg", "-i", path, "-af", f"silencedetect=noise={noise}:d={d}", "-f", "null", "-"],
-                       capture_output=True, text=True)
-    starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", r.stderr)]
-    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
-    return list(zip(starts, ends))
+def split_narration(raw, texts):
+    """Split Gemini audio without duplicate or zero-length boundaries."""
 
+    n = len(texts)
+    total = duration(raw)
+
+    if total <= 0:
+        raise RuntimeError("Gemini returned invalid audio duration")
+
+    tag = abs(hash(raw)) % 10**6
+
+    if n == 1:
+        return [polish(raw, f"{WORK}/n_{tag}_0.wav")]
+
+    sil = [
+        (a, b)
+        for a, b in silences(raw)
+        if b > a and a > 0.1 and b < total - 0.1
+    ]
+
+    sil.sort(key=lambda x: x[0])
+
+    weights = [max(1, len(t)) for t in texts]
+    total_weight = sum(weights)
+
+    avg = total / n
+    cuts = []
+    cumulative = 0
+    previous = 0.0
+
+    for i, weight in enumerate(weights[:-1]):
+
+        cumulative += weight
+        guess = cumulative / total_weight * total
+
+        min_cut = previous + max(0.5, avg * 0.20)
+        max_cut = total - (n - i - 1) * max(0.5, avg * 0.20)
+
+        if max_cut <= min_cut:
+            raise RuntimeError("Not enough audio duration to split stories")
+
+        candidates = [
+            ((a + b) / 2, b - a)
+            for a, b in sil
+            if min_cut <= (a + b) / 2 <= max_cut
+            and abs((a + b) / 2 - guess) <= avg * 0.65
+        ]
+
+        if candidates:
+            cut = min(
+                candidates,
+                key=lambda x: (abs(x[0] - guess), -x[1])
+            )[0]
+        else:
+            cut = min(max(guess, min_cut), max_cut)
+
+        cuts.append(cut)
+        previous = cut
+
+    edges = [0.0] + cuts + [total]
+
+    outputs = []
+
+    for i in range(n):
+        start = edges[i]
+        end = edges[i + 1]
+
+        if end - start < 0.25:
+            raise RuntimeError(
+                f"Invalid split for story {i + 1}: "
+                f"{start:.3f} - {end:.3f}"
+            )
+
+        dst = f"{WORK}/n_{tag}_{i}.wav"
+
+        outputs.append(polish(raw, dst, start, end))
+
+    return outputs
+
+
+def make_silence(out):
+    """Last-resort audio so the video pipeline can continue."""
+
+    run([
+        "ffmpeg", "-y",
+        "-f", "lavfi",
+        "-i", "anullsrc=r=24000:cl=mono",
+        "-t", "1.0",
+        "-c:a", "pcm_s16le",
+        out
+    ])
+
+    return out
+
+
+def make_narration(texts):
+    """Gemini first, Edge fallback, silence as final safety."""
+
+    n = len(texts)
+    outs = [None] * n
+
+    use_gemini = bool(GEMINI_KEY) and not USE_EDGE
+
+    voices = []
+
+    if use_gemini:
+        voices = list(dict.fromkeys([
+            resolve_voice(),
+            GEMINI_VOICE,
+            "Kore"
+        ]))
+
+        log("gemini voice candidates:", voices)
+
+    for c0 in range(0, n, TTS_CHUNK):
+
+        idxs = list(range(c0, min(n, c0 + TTS_CHUNK)))
+        done = False
+
+        if use_gemini:
+            try:
+                if c0 > 0:
+                    time.sleep(25)
+
+                joined = " <long pause> <long pause> ".join(
+                    texts[i] for i in idxs
+                )
+
+                raw = f"{WORK}/gem_{c0}.wav"
+
+                gemini_tts(joined, raw, voices)
+
+                split_files = split_narration(
+                    raw,
+                    [texts[i] for i in idxs]
+                )
+
+                if len(split_files) != len(idxs):
+                    raise RuntimeError("Incorrect Gemini split count")
+
+                for i, p in zip(idxs, split_files):
+                    outs[i] = p
+
+                done = True
+
+                log(
+                    f"gemini voice ok for stories "
+                    f"{idxs[0] + 1}-{idxs[-1] + 1}"
+                )
+
+            except QuotaError as ex:
+
+                log("Gemini quota exhausted:", str(ex)[:150])
+                use_gemini = False
+
+            except Exception as ex:
+
+                log(
+                    "Gemini voice failed -> Edge fallback:",
+                    str(ex)[:200]
+                )
+
+        if not done:
+
+            for i in idxs:
+
+                mp3 = f"{WORK}/e_{i}.mp3"
+                wav = f"{WORK}/n_e{i}.wav"
+
+                try:
+                    tts(texts[i], mp3)
+
+                    polish(mp3, wav)
+
+                    outs[i] = wav
+
+                    log(f"Edge TTS successful: story {i + 1}")
+
+                except Exception as ex:
+
+                    log(
+                        f"All TTS failed for story {i + 1}:",
+                        str(ex)[:150]
+                    )
+
+                    outs[i] = make_silence(
+                        f"{WORK}/silent_{i}.wav"
+                    )
+
+    if any(x is None for x in outs):
+        raise RuntimeError("Narration output incomplete")
+
+    return outs
 
 def split_narration(raw, texts):
     """One audio of N stories (separated by long pauses) -> N files. Cut at the longest silence near the expected spot."""
@@ -905,7 +1126,27 @@ def mix_audio(narr, durs, total):
     starts = [0.0]
     for k in range(1, len(durs)):
         starts.append(starts[-1] + durs[k - 1] - TRANS_SEC)
-    music = next((p for p in glob.glob("*.mp3") if "whoosh" not in p.lower()), None)
+    music_candidates = [
+    "for news .mp3",
+    "for news.mp3",
+    "News background.mp3"
+]
+
+music = next(
+    (p for p in music_candidates if os.path.isfile(p)),
+    None
+)
+
+if music is None:
+    music = next(
+        (
+            p for p in glob.glob("*.mp3")
+            if "whoosh" not in p.lower()
+        ),
+        None
+    )
+
+log("background music:", music or "NOT FOUND")
     whoosh = next((p for p in glob.glob("*.mp3") if "whoosh" in p.lower()), None)
     inputs, parts, labels, idx = [], [], [], 0
     for k, a in enumerate(narr):
