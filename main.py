@@ -237,8 +237,8 @@ def strip_dateline(t):
     return t.strip()
 
 
-def complete_text(text, max_words=55, max_sent=3):
-    """Only whole sentences, no cut-off ending: up to 3 sentences, about 40-55 words."""
+def complete_text(text, max_words=70, max_sent=6):
+    """Only whole sentences, no cut-off ending: the 2 lead paragraphs, up to ~70 words."""
     text = strip_dateline(text)
     sents = [x.strip() for x in re.split(r"(?<=[।?!])\s+", text) if x.strip()]
     sents = [x for x in sents if "…" not in x and "..." not in x and "[" not in x]
@@ -272,7 +272,7 @@ def fallback_text(it):
 
 
 def article_text(link):
-    """Lead paragraphs of the article body (RSS summaries are often cut off)."""
+    """First 2 paragraphs of the article BODY (starts at the dateline paragraph; AI summary box and standfirst are skipped)."""
     try:
         r = requests.get(link, headers=UA, timeout=30)
         page = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", r.text)
@@ -282,7 +282,7 @@ def article_text(link):
             if len(p) >= 50 and not re.search(r"फलो|सेयर|ट्विटर|फेसबुक|कमेन्ट|प्रतिक्रिया|सब्सक्राइब|पढ्नुहोस्|Copyright|ADVERTISEMENT", p):
                 paras.append(p)
         start = next((k for k, p in enumerate(paras) if strip_dateline(p) != p), 0)  # body starts at the dateline paragraph
-        return " ".join(paras[start:start + 3])[:1500]
+        return " ".join(paras[start:start + 2])[:1800]
     except Exception:
         return ""
 
@@ -291,12 +291,12 @@ def write_scripts(stories):
     if GEMINI_KEY:
         prompt = (
             "तिमी नेपाली टेलिभिजनका समाचार सम्पादक हौ। तलका प्रत्येक समाचारको 'headline' र 'script' लेख।\n\n"
-            "HEADLINE नियम: समाचारले के भन्न खोजेको हो त्यो मुख्य कुरा २०-३२ अक्षरको अति छोटो, सरल, सिधा एक लाइनमा "
-            "(प्रायः 'गर्दै/खेल्दै/जाँदै' जस्ता शैलीमा)। मिति, ठाउँ, एजेन्सी, विरामचिह्न (, । ...) नलेख।\n"
-            "SCRIPT नियम: समाचारको सुरुका अनुच्छेदका वाक्यहरू नै प्रयोग गर, तथ्य र शब्द धेरै नफेर; ३ पूर्ण वाक्य (४०-५५ शब्द), "
+            "HEADLINE नियम: समाचारले के भन्न खोजेको हो त्यो मुख्य कुरा २०-३२ अक्षरको अति छोटो, मीठो, सरल र पूर्ण (सुन्दा आफैँ बुझिने) "
+            "एक लाइनमा। मिति, ठाउँ, एजेन्सी, विरामचिह्न (, । ...) नलेख।\n"
+            "SCRIPT नियम: दिइएको समाचारका २ अनुच्छेदका वाक्यहरू नै प्रयोग गर, तथ्य र शब्द धेरै नफेर; पूर्ण वाक्य मात्र (जम्मा ४०-६५ शब्द), "
             "प्रत्येक वाक्य '।' ले टुङ्गिने। सुरुको मिति/ठाउँ (जस्तै '१६ मंसिर, काठमाडौं ।'), (रासस) र स्रोतको नाम हटाएर "
             "सिधै समाचारको मुख्य कुराबाट सुरु गर। नयाँ तथ्य नथप, अधुरो वाक्य नराख।\n\n"
-            "उदाहरण:\n"
+            "उदाहरण १:\n"
             "समाचार: '१६ मंसिर, काठमाडौं । आईसीसी क्रिकेट विश्वकप छनोट प्लेअफ आउँदो शुक्रबारदेखि काठमाडौंमा सुरु हुँदैछ । "
             "आठ टोली सहभागी प्रतियोगितामा खेल्ने नेपालसहित सबै राष्ट्रको अन्तिम टोली घोषणा भइसकेको छ। "
             "आईसीसी क्रिकेट विश्वकप लिग २ को पुछारका चार टोली अनि च्यालेन्ज लिगबाट आएका शीर्ष ४ टोलीले खेल्ने प्लेअफमा "
@@ -305,10 +305,19 @@ def write_scripts(stories):
             "script: 'आईसीसी क्रिकेट विश्वकप छनोट प्लेअफ आउँदो शुक्रबारदेखि काठमाडौंमा सुरु हुँदैछ । आठ टोली सहभागी प्रतियोगितामा "
             "खेल्ने नेपालसहित सबै राष्ट्रको अन्तिम टोली घोषणा भइसकेको छ। आईसीसी क्रिकेट विश्वकप लिग २ को पुछारका चार टोली अनि "
             "च्यालेन्ज लिगबाट आएका शीर्ष ४ टोलीले खेल्ने प्लेअफमा नेपालले सात फरक परिवेशका टोलीसँग प्रतिस्पर्धा गर्दैछ ।'\n\n"
+            "उदाहरण २:\n"
+            "समाचार: '१७ मंसिर, काठमाडौं । रुसले युक्रेनका विभिन्न क्षेत्रमा गरेको भीषण ड्रोन आक्रमणमा कम्तीमा २५ जनाको मृत्यु भएको छ । "
+            "आक्रमणका क्रममा राजधानी किभस्थित जर्मन दूतावासको भवनमा समेत क्षति पुगेको छ । "
+            "युक्रेनी अधिकारीहरूका अनुसार आक्रमणमा ९० जनाभन्दा बढी घाइते भएका छन् । तीमध्ये ५० जना राजधानी किभका छन् । "
+            "किभमा मात्रै कम्तीमा १० जनाको मृत्यु भएको छ ।'\n"
+            "headline: 'रुसी ड्रोन आक्रमणमा २५ जनाको मृत्यु'\n"
+            "script: 'रुसले युक्रेनका विभिन्न क्षेत्रमा गरेको भीषण ड्रोन आक्रमणमा कम्तीमा २५ जनाको मृत्यु भएको छ । आक्रमणका क्रममा राजधानी "
+            "किभस्थित जर्मन दूतावासको भवनमा समेत क्षति पुगेको छ । युक्रेनी अधिकारीहरूका अनुसार आक्रमणमा ९० जनाभन्दा बढी घाइते भएका छन् । "
+            "तीमध्ये ५० जना राजधानी किभका छन् । किभमा मात्रै कम्तीमा १० जनाको मृत्यु भएको छ ।'\n\n"
             "केवल JSON array फर्कार: [{\"headline\":\"..\",\"script\":\"..\"}, ...] उही क्रममा।\n\n"
         )
         for i, s in enumerate(stories, 1):
-            prompt += f"{i}. शीर्षक: {s['title']}\n   समाचार: {s['summary'][:1300]}\n"
+            prompt += f"{i}. शीर्षक: {s['title']}\n   समाचार: {s['summary'][:1500]}\n"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
         body = {"contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
@@ -323,7 +332,7 @@ def write_scripts(stories):
                         fh, fs = fallback_text(s)
                         h = strip_dateline(clean(a.get("headline", ""))).strip(" ,।.…-–")
                         s["headline"] = h if 8 <= len(h) <= 44 else fh
-                        sc = complete_text(a.get("script", ""), max_words=58) if a.get("script") else ""
+                        sc = complete_text(a.get("script", ""), max_words=75) if a.get("script") else ""
                         s["script"] = sc if len(sc.split()) >= 12 else fs
                     log("gemini ok")
                     return
@@ -746,11 +755,11 @@ def main():
     if len(stories) < 3:
         log("Too few stories found - stopping (nothing posted).")
         sys.exit(0)
-    for st in stories:  # full lead paragraphs of the article, so the news is complete
+    for st in stories:  # first 2 paragraphs of the article body
         full = article_text(st["link"]) if st.get("link") else ""
         if len(full) > len(st["summary"]):
             st["summary"] = full
-    # 2) then Gemini makes the short headline + 3-sentence news
+    # 2) then Gemini makes the short headline + news script
     write_scripts(stories)
     make_chevron_frames()
 
@@ -770,7 +779,7 @@ def main():
         bar_png = f"{WORK}/bar_{i}.png"
         bar_image(st["headline"], fontpath).save(bar_png)
         mp3 = f"{WORK}/n_{i}.mp3"
-        tts(complete_text(st["script"], max_words=60), mp3)  # starts at the real news; no place/date read out
+        tts(complete_text(st["script"], max_words=75), mp3)  # starts at the real news; no place/date read out
         nl = duration(mp3)
         last = i == len(stories) - 1
         d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
