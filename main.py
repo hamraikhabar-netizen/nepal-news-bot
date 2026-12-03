@@ -122,9 +122,13 @@ def fetch_news(now_utc):
                 if dt < cutoff:
                     continue
                 tags = [t.get("term", "") for t in e.get("tags", []) or []]
-                items.append({"title": clean(e.get("title", "")), "summary": clean(e.get("summary", "")),
-                              "link": e.get("link", ""), "time": dt, "tags": tags, "src": src,
-                              "img": feed_image(e)})
+                items.append({
+                    "title": clean(e.get("title", "")),
+                    "summary": clean(e.get("summary", "")),
+                    "link": e.get("link", ""),
+                    "time": dt, "tags": tags, "src": src, "img": feed_image(e),
+                    "body_html": e["content"][0].get("value", "") if e.get("content") else "",
+                })
                 n += 1
             log(f"feed ok   {url}  total={len(fp.entries)} in-window={n}")
         except Exception as ex:
@@ -132,6 +136,10 @@ def fetch_news(now_utc):
     return items
 
 
+JUNK_RE = re.compile(
+    r"(फलो|फोलो|शेयर|सेयर|लाइक|कमेन्ट|सब्सक्राइब)\s*(गर्नुहोस्|गरौं|गर्नु\s*होला|गर्न)|प्रतिक्रिया|यो पनि पढ्नुहोस्|पनि पढ्नुहोस्|थप पढ्नुहोस्|"
+    r"क्लिक गर्नुहोस्|युट्युब|यूट्युब|फेसबुक पेज|ट्विटरमा|इन्स्टाग्राम|टिकटक|SHARES|Share|Comment|Follow|Subscribe|ADVERTISEMENT|"
+    r"https?:|www\.|@|#|Copyright|साभार|फोटो:|तस्बिर:|तस्वीर:|स्रोत:|अनलाइनखबर संवाददाता")
 FEATURE_RE = re.compile(r"कसरी|फोटो फिचर|तस्बिरमा|भिडियो|सुन्नुहोस्|हेर्नुहोस्|राशिफल|संस्मरण|अन्तर्वार्ता|सम्पादकीय|टिप्स|जान्नुहोस्|रोचक|कथा|उपाय")
 
 
@@ -253,7 +261,7 @@ def complete_text(text, max_words=70, max_sent=6):
     """Only whole sentences, no cut-off ending: the 2 lead paragraphs, up to ~70 words."""
     text = strip_dateline(text)
     sents = [x.strip() for x in re.split(r"(?<=[।?!])\s+", text) if x.strip()]
-    sents = [x for x in sents if "…" not in x and "..." not in x and "[" not in x]
+    sents = [x for x in sents if "…" not in x and "..." not in x and "[" not in x and not JUNK_RE.search(x)]
     out, words = [], 0
     for sn in sents:
         n = len(sn.split())
@@ -283,20 +291,35 @@ def fallback_text(it):
     return short_headline(it["title"]), complete_text(it["summary"] or it["title"])
 
 
+def body_paragraphs(html_text):
+    """First 2 real paragraphs of the article BODY (from the dateline paragraph on).
+    AI-summary box, standfirst, share/comment/follow/ads text are skipped."""
+    page = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html_text or "")
+    paras = []
+    for p in re.findall(r"(?is)<p[^>]*>(.*?)</p>", page):
+        p = clean(p)
+        if JUNK_RE.search(p):  # drop only the junk sentences, keep the real news sentences
+            p = " ".join(x for x in re.split(r"(?<=[।?!])\s+", p) if not JUNK_RE.search(x))
+        if len(p) >= 60 and len(p.split()) >= 8:
+            paras.append(p)
+    start = next((k for k, p in enumerate(paras) if strip_dateline(p) != p), 0)  # body starts at the dateline paragraph
+    return " ".join(paras[start:start + 2])[:1800]
+
+
 def article_text(link):
-    """First 2 paragraphs of the article BODY (starts at the dateline paragraph; AI summary box and standfirst are skipped)."""
     try:
         r = requests.get(link, headers=UA, timeout=30)
-        page = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", r.text)
-        paras = []
-        for p in re.findall(r"(?is)<p[^>]*>(.*?)</p>", page):
-            p = clean(p)
-            if len(p) >= 50 and not re.search(r"फलो|सेयर|ट्विटर|फेसबुक|कमेन्ट|प्रतिक्रिया|सब्सक्राइब|पढ्नुहोस्|Copyright|ADVERTISEMENT", p):
-                paras.append(p)
-        start = next((k for k, p in enumerate(paras) if strip_dateline(p) != p), 0)  # body starts at the dateline paragraph
-        return " ".join(paras[start:start + 2])[:1800]
+        return body_paragraphs(r.text)
     except Exception:
         return ""
+
+
+def drop_title_sentences(text, title):
+    """Never read the headline: drop a sentence that is (almost) the same as the news title."""
+    tt = tokens(title)
+    sents = [x for x in re.split(r"(?<=[।?!])\s+", text) if x.strip()]
+    keep = [x for x in sents if jaccard(tokens(x), tt) < 0.75]
+    return " ".join(keep) if keep else text
 
 
 def write_scripts(stories):
@@ -307,7 +330,8 @@ def write_scripts(stories):
             "एक लाइनमा। मिति, ठाउँ, एजेन्सी, विरामचिह्न (, । ...) नलेख।\n"
             "SCRIPT नियम: दिइएको समाचारका २ अनुच्छेदका वाक्यहरू नै प्रयोग गर, तथ्य र शब्द धेरै नफेर; पूर्ण वाक्य मात्र (जम्मा ४०-६५ शब्द), "
             "प्रत्येक वाक्य '।' ले टुङ्गिने। सुरुको मिति/ठाउँ (जस्तै '१६ मंसिर, काठमाडौं ।'), (रासस) र स्रोतको नाम हटाएर "
-            "सिधै समाचारको मुख्य कुराबाट सुरु गर। नयाँ तथ्य नथप, अधुरो वाक्य नराख।\n\n"
+            "सिधै समाचारको मुख्य कुराबाट सुरु गर। शीर्षक नदोहोर्याऊ; शेयर/कमेन्ट/फलो/प्रतिक्रिया जस्ता कुरा कदापि नलेख। "
+            "नयाँ तथ्य नथप, अधुरो वाक्य नराख।\n\n"
             "उदाहरण १:\n"
             "समाचार: '१६ मंसिर, काठमाडौं । आईसीसी क्रिकेट विश्वकप छनोट प्लेअफ आउँदो शुक्रबारदेखि काठमाडौंमा सुरु हुँदैछ । "
             "आठ टोली सहभागी प्रतियोगितामा खेल्ने नेपालसहित सबै राष्ट्रको अन्तिम टोली घोषणा भइसकेको छ। "
@@ -422,12 +446,12 @@ def logo_overlay(logo, max_w=420, max_h=170):
     return canvas
 
 
-BAR = dict(x0=260, x1=1660, y0=925, y1=1050, panel=260)
+BAR = dict(x0=360, x1=1560, y0=925, y1=1050, panel=240)
 CHEV_FRAMES = 24
 PALETTE = [(226, 28, 36), (247, 148, 29), (255, 212, 0)]
 
 
-def fit_text(draw, text, fontpath, max_w, start=66, minimum=36):
+def fit_text(draw, text, fontpath, max_w, start=62, minimum=34):
     size = start
     while size >= minimum:
         f = ImageFont.truetype(fontpath, size)
@@ -453,8 +477,8 @@ def bar_image(headline, fontpath):
     img.paste(grad, (x0, y0))
     d = ImageDraw.Draw(img)
     d.rectangle([x0, y0, x1, y0 + 4], fill=(255, 255, 255, 90))  # thin highlight
-    d.polygon([(x0, y0), (x0 + pw, y0), (x0 + pw - 46, y1), (x0, y1)], fill=(244, 240, 236, 255))
-    tx0, tx1 = x0 + pw + 20, x1 - 22
+    d.polygon([(x0, y0), (x0 + pw, y0), (x0 + pw - 40, y1), (x0, y1)], fill=(244, 240, 236, 255))
+    tx0, tx1 = x0 + pw + 18, x1 - 20
     f, text = fit_text(d, headline, fontpath, tx1 - tx0 - 10)
     tw = d.textlength(text, font=f)
     tx, ty = tx0 + (tx1 - tx0 - tw) / 2, y0 + bh / 2
@@ -478,8 +502,8 @@ def make_chevron_frames():
             u = i * 0.75 + fr / CHEV_FRAMES * 3
             k = int(u) % 3
             col = _mix(PALETTE[k], PALETTE[(k + 1) % 3], u - int(u))
-            ox = x0 + 36 + i * 62
-            t, dep = 36, 36
+            ox = x0 + 30 + i * 58
+            t, dep = 34, 34
             d.polygon([(ox, y0 + 28), (ox + t, y0 + 28), (ox + t + dep, ymid), (ox + t, y1 - 28),
                        (ox, y1 - 28), (ox + dep, ymid)], fill=col + (255,))
         img.save(f"{WORK}/chev_{fr:02d}.png")
@@ -795,9 +819,11 @@ def main():
     if len(stories) < 3:
         log("Too few stories found - stopping (nothing posted).")
         sys.exit(0)
-    for st in stories:  # first 2 paragraphs of the article body
-        full = article_text(st["link"]) if st.get("link") else ""
-        if len(full) > len(st["summary"]):
+    for st in stories:  # first 2 paragraphs of the article body (RSS full text first, then the page)
+        full = body_paragraphs(st.get("body_html", ""))
+        if len(full) < 80 and st.get("link"):
+            full = article_text(st["link"])
+        if len(full) >= 80:
             st["summary"] = full
     # 2) then Gemini makes the short headline + news script
     write_scripts(stories)
@@ -819,7 +845,8 @@ def main():
         bar_png = f"{WORK}/bar_{i}.png"
         bar_image(st["headline"], fontpath).save(bar_png)
         mp3 = f"{WORK}/n_{i}.mp3"
-        tts(complete_text(st["script"], max_words=75), mp3)  # starts at the real news; no place/date read out
+        # real news only: no headline / date / place / share / comment text is read out
+        tts(complete_text(drop_title_sentences(st["script"], st["title"]), max_words=75), mp3)
         nl = duration(mp3)
         last = i == len(stories) - 1
         d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
