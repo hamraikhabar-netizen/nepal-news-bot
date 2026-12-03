@@ -237,8 +237,8 @@ def strip_dateline(t):
     return t.strip()
 
 
-def complete_text(text, max_words=42, max_sent=3):
-    """Only whole sentences, no cut-off ending. Roughly 30-42 words."""
+def complete_text(text, max_words=55, max_sent=3):
+    """Only whole sentences, no cut-off ending: up to 3 sentences, about 40-55 words."""
     text = strip_dateline(text)
     sents = [x.strip() for x in re.split(r"(?<=[।?!])\s+", text) if x.strip()]
     sents = [x for x in sents if "…" not in x and "..." not in x and "[" not in x]
@@ -272,18 +272,17 @@ def fallback_text(it):
 
 
 def article_text(link):
-    """First paragraphs of the article page (RSS summaries are often cut off)."""
+    """Lead paragraphs of the article body (RSS summaries are often cut off)."""
     try:
         r = requests.get(link, headers=UA, timeout=30)
         page = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", r.text)
         paras = []
         for p in re.findall(r"(?is)<p[^>]*>(.*?)</p>", page):
             p = clean(p)
-            if len(p) >= 50 and not re.search(r"फलो|सेयर|ट्विटर|फेसबुक|कमेन्ट|प्रतिक्रिया|सब्सक्राइब|पढ्नुहोस्|Copyright", p):
+            if len(p) >= 50 and not re.search(r"फलो|सेयर|ट्विटर|फेसबुक|कमेन्ट|प्रतिक्रिया|सब्सक्राइब|पढ्नुहोस्|Copyright|ADVERTISEMENT", p):
                 paras.append(p)
-            if len(paras) >= 4:
-                break
-        return " ".join(paras)[:1200]
+        start = next((k for k, p in enumerate(paras) if strip_dateline(p) != p), 0)  # body starts at the dateline paragraph
+        return " ".join(paras[start:start + 3])[:1500]
     except Exception:
         return ""
 
@@ -291,19 +290,25 @@ def article_text(link):
 def write_scripts(stories):
     if GEMINI_KEY:
         prompt = (
-            "तिमी नेपाली टेलिभिजनका समाचार वाचक हौ। तलका समाचारहरूको लागि प्रत्येकको 'headline' र 'script' लेख।\n"
-            "नियम: शुद्ध औपचारिक नेपाली। "
-            "headline: समाचारले के भन्न खोजेको हो त्यही मुख्य कुरा एक लाइनको छोटो समाचारजस्तो बनाऊ (३०-४२ अक्षर); कसले/के भयो/मुख्य तथ्य (सङ्ख्या वा नाम) सबै समेटेको होस्, "
-            "ताकि शीर्षक पढेर मात्र पूरा समाचार बुझियोस्। उदाहरण: 'बस दुर्घटनामा ५ जनाको मृत्यु, १२ घाइते'। "
-            "बीचमै कटेको वा अधुरो नहोस्, '...' नलेख। मिति, ठाउँ वा समाचार एजेन्सी नलेख। "
-            "script: २-३ पूर्ण वाक्य, जम्मा ३०-४२ शब्द; प्रत्येक वाक्य '।' ले टुङ्गिनुपर्छ, कुनै वाक्य अधुरो नहोस्। "
-            "समाचारको मुख्य कुराबाट सिधै सुरु गर: कसले के गर्‍यो, कहाँ, कति (सङ्ख्या), किन। "
-            "सुरुमा ठाउँ (काठमाडौं, वीरगञ्ज आदि), मिति (१६ मंसिर आदि), (रासस) वा स्रोतको नाम कदापि नलेख। "
-            "शीर्षक दोहोर्याउन हुँदैन; नयाँ तथ्य नथप। "
+            "तिमी नेपाली टेलिभिजनका समाचार सम्पादक हौ। तलका प्रत्येक समाचारको 'headline' र 'script' लेख।\n\n"
+            "HEADLINE नियम: समाचारले के भन्न खोजेको हो त्यो मुख्य कुरा २०-३२ अक्षरको अति छोटो, सरल, सिधा एक लाइनमा "
+            "(प्रायः 'गर्दै/खेल्दै/जाँदै' जस्ता शैलीमा)। मिति, ठाउँ, एजेन्सी, विरामचिह्न (, । ...) नलेख।\n"
+            "SCRIPT नियम: समाचारको सुरुका अनुच्छेदका वाक्यहरू नै प्रयोग गर, तथ्य र शब्द धेरै नफेर; ३ पूर्ण वाक्य (४०-५५ शब्द), "
+            "प्रत्येक वाक्य '।' ले टुङ्गिने। सुरुको मिति/ठाउँ (जस्तै '१६ मंसिर, काठमाडौं ।'), (रासस) र स्रोतको नाम हटाएर "
+            "सिधै समाचारको मुख्य कुराबाट सुरु गर। नयाँ तथ्य नथप, अधुरो वाक्य नराख।\n\n"
+            "उदाहरण:\n"
+            "समाचार: '१६ मंसिर, काठमाडौं । आईसीसी क्रिकेट विश्वकप छनोट प्लेअफ आउँदो शुक्रबारदेखि काठमाडौंमा सुरु हुँदैछ । "
+            "आठ टोली सहभागी प्रतियोगितामा खेल्ने नेपालसहित सबै राष्ट्रको अन्तिम टोली घोषणा भइसकेको छ। "
+            "आईसीसी क्रिकेट विश्वकप लिग २ को पुछारका चार टोली अनि च्यालेन्ज लिगबाट आएका शीर्ष ४ टोलीले खेल्ने प्लेअफमा "
+            "नेपालले सात फरक परिवेशका टोलीसँग प्रतिस्पर्धा गर्दैछ ।'\n"
+            "headline: 'विश्व कप प्लेअफ खेल्दै नेपाल'\n"
+            "script: 'आईसीसी क्रिकेट विश्वकप छनोट प्लेअफ आउँदो शुक्रबारदेखि काठमाडौंमा सुरु हुँदैछ । आठ टोली सहभागी प्रतियोगितामा "
+            "खेल्ने नेपालसहित सबै राष्ट्रको अन्तिम टोली घोषणा भइसकेको छ। आईसीसी क्रिकेट विश्वकप लिग २ को पुछारका चार टोली अनि "
+            "च्यालेन्ज लिगबाट आएका शीर्ष ४ टोलीले खेल्ने प्लेअफमा नेपालले सात फरक परिवेशका टोलीसँग प्रतिस्पर्धा गर्दैछ ।'\n\n"
             "केवल JSON array फर्कार: [{\"headline\":\"..\",\"script\":\"..\"}, ...] उही क्रममा।\n\n"
         )
         for i, s in enumerate(stories, 1):
-            prompt += f"{i}. शीर्षक: {s['title']}\n   विवरण: {s['summary'][:900]}\n"
+            prompt += f"{i}. शीर्षक: {s['title']}\n   समाचार: {s['summary'][:1300]}\n"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
         body = {"contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
@@ -316,9 +321,9 @@ def write_scripts(stories):
                 if len(arr) == len(stories):
                     for s, a in zip(stories, arr):
                         fh, fs = fallback_text(s)
-                        h = strip_dateline(clean(a.get("headline", "")).rstrip("….")).rstrip("….")
-                        s["headline"] = h if 12 <= len(h) <= 52 else fh
-                        sc = complete_text(a.get("script", ""), max_words=48) if a.get("script") else ""
+                        h = strip_dateline(clean(a.get("headline", ""))).strip(" ,।.…-–")
+                        s["headline"] = h if 8 <= len(h) <= 44 else fh
+                        sc = complete_text(a.get("script", ""), max_words=58) if a.get("script") else ""
                         s["script"] = sc if len(sc.split()) >= 12 else fs
                     log("gemini ok")
                     return
@@ -741,11 +746,11 @@ def main():
     if len(stories) < 3:
         log("Too few stories found - stopping (nothing posted).")
         sys.exit(0)
-    for st in stories:  # fuller text than RSS summary, so the news is complete
+    for st in stories:  # full lead paragraphs of the article, so the news is complete
         full = article_text(st["link"]) if st.get("link") else ""
         if len(full) > len(st["summary"]):
             st["summary"] = full
-    # 2) then Gemini makes headline + short complete news
+    # 2) then Gemini makes the short headline + 3-sentence news
     write_scripts(stories)
     make_chevron_frames()
 
