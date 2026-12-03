@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Hamro Chitwan - automatic news video bot
 Sources: Onlinekhabar + Setopati RSS | Topics: politics, accident, international, sports (main news only)
+Voice: Gemini TTS (AI Studio voice, news-anchor style) with free edge-tts as fallback.
 Output: 1920x1080 video, posted (scheduled) to Facebook at 7 AM / 7 PM Nepal time.
 """
-import asyncio, glob, html, json, os, re, subprocess, sys, time
+import asyncio, base64, glob, html, json, os, re, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 
 import feedparser
@@ -23,8 +24,8 @@ def env(name, default=""):
 HOURS = float(env("MAX_AGE_HOURS", "10"))
 MAX_STORIES = int(env("MAX_STORIES", "10"))
 FEEDS = [u for u in env("FEEDS", "https://www.onlinekhabar.com/feed,https://www.setopati.com/feed").split(",") if u]
-VOICE = env("TTS_VOICE", "ne-NP-SagarNeural")   # female: ne-NP-HemkalaNeural
-VOICE_RATE = env("TTS_RATE", "+25%")
+VOICE = env("TTS_VOICE", "ne-NP-SagarNeural")   # fallback voice (edge-tts); female: ne-NP-HemkalaNeural
+VOICE_RATE = env("TTS_RATE", "+25%")            # fallback voice speed
 MUSIC_VOL = float(env("MUSIC_VOLUME", "0.045"))
 WHOOSH_VOL = float(env("WHOOSH_VOLUME", "0.5"))
 TRANSITIONS = ["fade", "circleopen", "radial", "zoomin", "dissolve", "fadeblack"]  # photo never slides here
@@ -32,6 +33,12 @@ TRANS_SEC = 0.8
 IMG_CROP = float(env("IMG_CROP", "0.05"))
 GEMINI_KEY = env("GEMINI_API_KEY")
 GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
+TTS_MODEL = env("TTS_MODEL", "gemini-3.8-flash-tts")        # Gemini voice model (AI Studio "Generate speech")
+GEMINI_VOICE = env("GEMINI_VOICE", "Cruz")                  # voice name chosen in AI Studio
+TTS_STYLE = env("TTS_STYLE", "Professional Nepali television news anchor: formal, authoritative and crisp, "
+                             "clear pure Nepali pronunciation, brisk confident news-reading pace, no emotion")
+TTS_CHUNK = int(env("TTS_CHUNK", "5"))                      # stories per Gemini voice request (free tier = few requests/day)
+USE_EDGE = env("USE_EDGE", "0") == "1"                      # 1 = skip Gemini voice, use free edge-tts
 FB_PAGE_ID = env("FB_PAGE_ID")
 FB_TOKEN = env("FB_PAGE_TOKEN")
 FB_VERSION = env("FB_API_VERSION", "v24.0")
@@ -218,7 +225,7 @@ def pick_stories(items, now_utc):
     return chosen
 
 
-# ------------------------------------------------------------------ text (Gemini optional)
+# ------------------------------------------------------------------ text (Gemini)
 MONTHS = ("बैशाख|वैशाख|जेठ|असार|असाढ|साउन|श्रावण|भदौ|भाद्र|असोज|आश्विन|कात्तिक|कार्तिक|मंसिर|मङ्सिर|मंसीर|"
           "पुस|पुष|पौष|माघ|फागुन|फाल्गुन|चैत्र|चैत")
 PLACES = ("काठमाडौं|काठमाण्डौं|पोखरा|विराटनगर|बिराटनगर|वीरगञ्ज|वीरगंज|बीरगञ्ज|बीरगंज|बुटवल|भैरहवा|नेपालगञ्ज|धनगढी|"
@@ -275,7 +282,7 @@ def complete_text(text, max_words=70, max_sent=6):
     return res
 
 
-def short_headline(t, limit=48):
+def short_headline(t, limit=34):
     """Fallback (no Gemini): keep headline complete; use first full clause only if title is too long."""
     t = strip_dateline(t)
     if len(t) <= limit:
@@ -326,9 +333,11 @@ def write_scripts(stories):
     if GEMINI_KEY:
         prompt = (
             "तिमी नेपाली टेलिभिजनका समाचार सम्पादक हौ। तलका प्रत्येक समाचारको 'headline' र 'script' लेख।\n\n"
-            "HEADLINE नियम: समाचारले के भन्न खोजेको हो त्यो मुख्य कुरा २०-३२ अक्षरको अति छोटो, मीठो, सरल र पूर्ण (सुन्दा आफैँ बुझिने) "
-            "एक लाइनमा। मिति, ठाउँ, एजेन्सी, विरामचिह्न (, । ...) नलेख।\n"
-            "SCRIPT नियम: दिइएको समाचारका २ अनुच्छेदका वाक्यहरू नै प्रयोग गर, तथ्य र शब्द धेरै नफेर; पूर्ण वाक्य मात्र (जम्मा ४०-६५ शब्द), "
+            "HEADLINE नियम: अति छोटो (१६-२८ अक्षर), एक लाइनमा, तर शीर्षक पढेर मात्र पूरा समाचार बुझिने: "
+            "कसले + के भयो + मुख्य सङ्ख्या/नतिजा (छोटा शब्दमा)। मीठो र सरल, अधुरो होइन। "
+            "मिति, ठाउँ, एजेन्सी, विरामचिह्न (, । ...) नलेख।\n"
+            "SCRIPT नियम: शुद्ध औपचारिक नेपाली समाचार वाचनको भाषा; अङ्ग्रेजी अक्षर नलेख (नाम र संस्थाहरू देवनागरीमा)। "
+            "दिइएको समाचारका २ अनुच्छेदका वाक्यहरू नै प्रयोग गर, तथ्य र शब्द धेरै नफेर; पूर्ण वाक्य मात्र (जम्मा ४०-६५ शब्द), "
             "प्रत्येक वाक्य '।' ले टुङ्गिने। सुरुको मिति/ठाउँ (जस्तै '१६ मंसिर, काठमाडौं ।'), (रासस) र स्रोतको नाम हटाएर "
             "सिधै समाचारको मुख्य कुराबाट सुरु गर। शीर्षक नदोहोर्याऊ; शेयर/कमेन्ट/फलो/प्रतिक्रिया जस्ता कुरा कदापि नलेख। "
             "नयाँ तथ्य नथप, अधुरो वाक्य नराख।\n\n"
@@ -346,7 +355,7 @@ def write_scripts(stories):
             "आक्रमणका क्रममा राजधानी किभस्थित जर्मन दूतावासको भवनमा समेत क्षति पुगेको छ । "
             "युक्रेनी अधिकारीहरूका अनुसार आक्रमणमा ९० जनाभन्दा बढी घाइते भएका छन् । तीमध्ये ५० जना राजधानी किभका छन् । "
             "किभमा मात्रै कम्तीमा १० जनाको मृत्यु भएको छ ।'\n"
-            "headline: 'रुसी ड्रोन आक्रमणमा २५ जनाको मृत्यु'\n"
+            "headline: 'रुसी ड्रोनबाट २५ जनाको मृत्यु'\n"
             "script: 'रुसले युक्रेनका विभिन्न क्षेत्रमा गरेको भीषण ड्रोन आक्रमणमा कम्तीमा २५ जनाको मृत्यु भएको छ । आक्रमणका क्रममा राजधानी "
             "किभस्थित जर्मन दूतावासको भवनमा समेत क्षति पुगेको छ । युक्रेनी अधिकारीहरूका अनुसार आक्रमणमा ९० जनाभन्दा बढी घाइते भएका छन् । "
             "तीमध्ये ५० जना राजधानी किभका छन् । किभमा मात्रै कम्तीमा १० जनाको मृत्यु भएको छ ।'\n\n"
@@ -367,7 +376,7 @@ def write_scripts(stories):
                     for s, a in zip(stories, arr):
                         fh, fs = fallback_text(s)
                         h = strip_dateline(clean(a.get("headline", ""))).strip(" ,।.…-–")
-                        s["headline"] = h if 8 <= len(h) <= 44 else fh
+                        s["headline"] = h if 8 <= len(h) <= 36 else fh
                         sc = complete_text(a.get("script", ""), max_words=75) if a.get("script") else ""
                         s["script"] = sc if len(sc.split()) >= 12 else fs
                     log("gemini ok")
@@ -446,12 +455,12 @@ def logo_overlay(logo, max_w=420, max_h=170):
     return canvas
 
 
-BAR = dict(x0=360, x1=1560, y0=925, y1=1050, panel=240)
+BAR = dict(x0=330, x1=1590, y0=925, y1=1050, panel=230)
 CHEV_FRAMES = 24
 PALETTE = [(226, 28, 36), (247, 148, 29), (255, 212, 0)]
 
 
-def fit_text(draw, text, fontpath, max_w, start=62, minimum=34):
+def fit_text(draw, text, fontpath, max_w, start=76, minimum=44):
     size = start
     while size >= minimum:
         f = ImageFont.truetype(fontpath, size)
@@ -502,8 +511,8 @@ def make_chevron_frames():
             u = i * 0.75 + fr / CHEV_FRAMES * 3
             k = int(u) % 3
             col = _mix(PALETTE[k], PALETTE[(k + 1) % 3], u - int(u))
-            ox = x0 + 30 + i * 58
-            t, dep = 34, 34
+            ox = x0 + 26 + i * 54
+            t, dep = 32, 32
             d.polygon([(ox, y0 + 28), (ox + t, y0 + 28), (ox + t + dep, ymid), (ox + t, y1 - 28),
                        (ox, y1 - 28), (ox + dep, ymid)], fill=col + (255,))
         img.save(f"{WORK}/chev_{fr:02d}.png")
@@ -632,6 +641,7 @@ async def _tts(text, out):
 
 
 def tts(text, out):
+    """Fallback voice (free edge-tts)."""
     for attempt in range(4):
         try:
             asyncio.run(_tts(text, out))
@@ -641,6 +651,156 @@ def tts(text, out):
             log(f"tts attempt {attempt + 1} failed: {ex}")
         time.sleep(3 * (attempt + 1))
     raise RuntimeError("TTS failed")
+
+
+class QuotaError(Exception):
+    pass
+
+
+TTS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+
+
+def resolve_voice():
+    """AI Studio shows 'Cruz'; the API wants the voice id from the voice library (falls back to the plain name)."""
+    name = GEMINI_VOICE
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/voices",
+                         headers={"x-goog-api-key": GEMINI_KEY}, params={"search": name, "page_size": 50}, timeout=30)
+        for v in r.json().get("voices", []) or []:
+            if any(isinstance(x, str) and x.lower() == name.lower() for x in v.values()):
+                return v.get("id") or v.get("voice") or v.get("name") or name
+    except Exception as ex:
+        log("voice lookup failed:", str(ex)[:100])
+    return name
+
+
+def gemini_tts(text, out_wav, voices):
+    """One Gemini TTS request -> 24kHz mono wav. Raises QuotaError when the free quota is used up."""
+    hdr = {"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}
+    err = ""
+    for voice in voices:
+        body = {
+            "model": TTS_MODEL,
+            "input": [{"type": "user_input", "content": [{
+                "type": "text", "text": text,
+                "annotations": [{"type": "speech_metadata", "style": TTS_STYLE}]}]}],
+            "response_format": {"type": "audio", "mime_type": "audio/l16", "sample_rate": 24000},
+            "generation_config": {"speech_config": [{"voice": voice}]},
+        }
+        for attempt in range(2):
+            try:
+                r = requests.post(TTS_URL, headers=hdr, json=body, timeout=300)
+            except Exception as ex:
+                err = str(ex)
+                time.sleep(5)
+                continue
+            if r.status_code == 429:
+                if attempt == 0:
+                    log("gemini tts 429 - waiting 40s")
+                    time.sleep(40)
+                    continue
+                raise QuotaError(r.text[:200])
+            if r.status_code in (400, 404):
+                err = r.text[:200]
+                break  # bad voice name -> try the next candidate
+            if not r.ok:
+                err = f"{r.status_code} {r.text[:150]}"
+                time.sleep(8)
+                continue
+            b64 = None
+            for step in r.json().get("steps", []) or []:
+                for c in step.get("content", []) or []:
+                    if c.get("type") == "audio" and c.get("data"):
+                        b64 = c["data"]
+            if not b64:
+                err = "no audio in response"
+                continue
+            raw = base64.b64decode(b64)
+            if raw[:4] == b"RIFF":
+                open(out_wav, "wb").write(raw)
+            else:
+                open(out_wav + ".pcm", "wb").write(raw)
+                run(["ffmpeg", "-y", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", out_wav + ".pcm", out_wav])
+            return
+    raise RuntimeError("gemini tts failed: " + err)
+
+
+POLISH = ("silenceremove=start_periods=1:start_duration=0:start_threshold=-42dB:start_silence=0.06,areverse,"
+          "silenceremove=start_periods=1:start_duration=0:start_threshold=-42dB:start_silence=0.06,areverse,"
+          "loudnorm=I=-16:TP=-1.5:LRA=11")
+
+
+def polish(src, dst, a=None, b=None):
+    """Cut [a,b], trim silence at both ends (continuous reading) and even out the loudness."""
+    cmd = ["ffmpeg", "-y"]
+    if a is not None:   # seek BEFORE -i, so the silence trimming only sees this story
+        cmd += ["-ss", f"{a:.3f}", "-to", f"{b:.3f}"]
+    run(cmd + ["-i", src, "-af", POLISH, "-ar", "24000", "-ac", "1", dst])
+    return dst
+
+
+def silences(path, noise="-34dB", d=0.45):
+    r = subprocess.run(["ffmpeg", "-i", path, "-af", f"silencedetect=noise={noise}:d={d}", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", r.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
+    return list(zip(starts, ends))
+
+
+def split_narration(raw, texts):
+    """One audio of N stories (separated by long pauses) -> N files. Cut at the longest silence near the expected spot."""
+    n = len(texts)
+    total = duration(raw)
+    tag = abs(hash(raw)) % 10 ** 6
+    if n == 1:
+        return [polish(raw, f"{WORK}/n_{tag}_0.wav")]
+    sil = [(a, b) for a, b in silences(raw) if a > 0.3 and b < total - 0.2]
+    tot_chars = sum(len(t) for t in texts)
+    avg = total / n
+    cuts, cum = [], 0
+    for t in texts[:-1]:
+        cum += len(t)
+        guess = cum / tot_chars * total
+        near = [(b - a, (a + b) / 2) for a, b in sil if abs((a + b) / 2 - guess) <= 0.45 * avg]
+        cuts.append(max(near)[1] if near else guess)
+    edges = [0.0] + sorted(cuts) + [total]
+    return [polish(raw, f"{WORK}/n_{tag}_{i}.wav", edges[i], edges[i + 1]) for i in range(n)]
+
+
+def make_narration(texts):
+    """Gemini voice (few requests: TTS_CHUNK stories each). If quota/error -> free edge-tts for that part."""
+    n = len(texts)
+    outs = [None] * n
+    use_gemini = bool(GEMINI_KEY) and not USE_EDGE
+    voices = []
+    if use_gemini:
+        voices = list(dict.fromkeys([resolve_voice(), GEMINI_VOICE, "Kore"]))
+        log("gemini voice candidates:", voices)
+    for c0 in range(0, n, TTS_CHUNK):
+        idxs = list(range(c0, min(n, c0 + TTS_CHUNK)))
+        done = False
+        if use_gemini:
+            try:
+                if c0 > 0:
+                    time.sleep(25)   # free tier allows only ~3 requests per minute
+                joined = " <long pause> <long pause> ".join(texts[i] for i in idxs)
+                raw = f"{WORK}/gem_{c0}.wav"
+                gemini_tts(joined, raw, voices)
+                for i, p in zip(idxs, split_narration(raw, [texts[i] for i in idxs])):
+                    outs[i] = p
+                done = True
+                log(f"gemini voice ok for stories {idxs[0] + 1}-{idxs[-1] + 1}")
+            except QuotaError as ex:
+                log("Gemini voice quota used up -> edge-tts for the rest:", str(ex)[:120])
+                use_gemini = False
+            except Exception as ex:
+                log("Gemini voice failed -> edge-tts for this part:", str(ex)[:160])
+        if not done:
+            for i in idxs:
+                mp3 = f"{WORK}/e_{i}.mp3"
+                tts(texts[i], mp3)
+                outs[i] = polish(mp3, f"{WORK}/n_e{i}.wav")
+    return outs
 
 
 def duration(path):
@@ -677,7 +837,7 @@ def render_bg_clip(base, dur, motion, out):
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", out])
 
 
-def render_segment(i, bases, bar_png, logo_png, dur, motion_start=0):
+def render_segment(i, bases, bar_png, logo_png, dur, motion_start=0, last=False):
     out = f"{WORK}/seg_{i}.mp4"
     n = len(bases)
     clip_d = dur / n
@@ -694,7 +854,11 @@ def render_segment(i, bases, bar_png, logo_png, dur, motion_start=0):
         run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", bg])
     else:
         bg = clips[0]
-    slide = "-W*pow(1-min(t/0.45,1),2)"
+    t_in = 0.15 if i == 0 else TRANS_SEC + 0.05          # headline bar slides in AFTER the transition is over
+    t_out = dur - TRANS_SEC - 0.4                         # and slides out before the next transition starts
+    slide = f"-W*pow(1-clip((t-{t_in:.2f})/0.5,0,1),2)"
+    if not last:
+        slide += f"-W*pow(clip((t-{t_out:.2f})/0.35,0,1),2)"
     fc = (
         f"[0:v][1:v]overlay=x='{slide}':y=0:format=auto[b1];"
         f"[b1][2:v]overlay=x='{slide}':y=0:format=auto[b2];"
@@ -747,7 +911,7 @@ def mix_audio(narr, durs, total):
     for k, a in enumerate(narr):
         inputs += ["-i", a]
         ms = int((starts[k] + 0.3) * 1000)
-        parts.append(f"[{idx}:a]aresample=44100,adelay={ms}|{ms},volume=1.6[n{k}]")
+        parts.append(f"[{idx}:a]aresample=44100,adelay={ms}|{ms},volume=1.0[n{k}]")
         labels.append(f"[n{k}]")
         idx += 1
     if whoosh:
@@ -836,6 +1000,10 @@ def main():
 
     label = "बिहानका" if slot == "morning" else "साँझका"
 
+    # 3) voice: real news only (no headline / date / place / share / comment), read continuously
+    spoken = [complete_text(drop_title_sentences(st["script"], st["title"]), max_words=75) for st in stories]
+    narr_files = make_narration(spoken)
+
     segs, durs, narr = [], [], []
     motion_counter = 0
     for i, st in enumerate(stories):
@@ -844,9 +1012,7 @@ def main():
         log(f"    photos found: {len(imgs)}")
         bar_png = f"{WORK}/bar_{i}.png"
         bar_image(st["headline"], fontpath).save(bar_png)
-        mp3 = f"{WORK}/n_{i}.mp3"
-        # real news only: no headline / date / place / share / comment text is read out
-        tts(complete_text(drop_title_sentences(st["script"], st["title"]), max_words=75), mp3)
+        mp3 = narr_files[i]
         nl = duration(mp3)
         last = i == len(stories) - 1
         d = max(4.5, nl + (1.5 if last else TRANS_SEC + 0.12))
@@ -856,7 +1022,7 @@ def main():
             base = f"{WORK}/base_{i}_{j}.jpg"
             make_base_frame(im, base, logo)
             bases.append(base)
-        segs.append(render_segment(i, bases, bar_png, logo_png, d, motion_counter))
+        segs.append(render_segment(i, bases, bar_png, logo_png, d, motion_counter, last=last))
         motion_counter += len(bases)
         durs.append(d)
         narr.append(mp3)
