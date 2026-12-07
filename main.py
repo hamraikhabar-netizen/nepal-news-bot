@@ -301,4 +301,20 @@ def build(news):
 def post_facebook(path, news, greeting):
     pid, tok = os.environ["FB_PAGE_ID"], os.environ["FB_PAGE_TOKEN"]
     lines = [greeting, ""] + [f"{i}. {n['head']}" for i, n in enumerate(news, 1)] + \
-            ["", "स्रोत: अनलाइनखबर, सेतोपाटी", "#हाम्रोच
+            ["", "स्रोत: अनलाइनखबर, सेतोपाटी", "#हाम्रोचितवन #नेपालीसमाचार"]
+    with open(path, "rb") as f:
+        r = requests.post(f"https://graph-video.facebook.com/v19.0/{pid}/videos",
+                          data={"access_token": tok, "title": greeting, "description": "\n".join(lines)},
+                          files={"source": f}, timeout=1800)
+    print(r.status_code, r.text); r.raise_for_status()
+
+if __name__ == "__main__":
+    greeting = "हाम्रो चितवन - बिहानको मुख्य समाचार" if dt.datetime.now(NPT).hour < 12 else "हाम्रो चितवन - साँझको मुख्य समाचार"
+    if TEST:
+        news = [dict(head=h, src="अनलाइनखबर", image=brand_bg(), body="")
+                for h in ["छोटो हेडलाइन", "यो अलि लामो हेडलाइन हो जसले दुई लाइन लिन सक्छ र पूरा देखिनुपर्छ भन्ने परीक्षण गर्छ"]]
+    else:
+        news = select(fetch_news())
+        if len(news) < 3: sys.exit("photo + body bhayeko news pugena, video banaiyena")
+    video = build(news)
+    if not TEST: post_facebook(video, news, greeting)
