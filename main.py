@@ -1,269 +1,262 @@
-Install GitHub Mobile for Android
-GitHub Mobile for Android
-hamraikhabar-netizen
-nepal-news-bot
-Repository navigation
-Code
-Issues
-Pull requests
-Actions
-Projects
-Security and quality
-Insights
-Settings
-Commit 10cbccc
-hamraikhabar-netizen
-hamraikhabar-netizen
-authored
-last week
-Verified
-Update main.py
-main
-1 parent 
-053dc2a
- commit 
-10cbccc
-1 file changed
+#!/usr/bin/env python3
+"""Hamro Chitwan - 7AM / 7PM news video bot (Onlinekhabar + Setopati -> Facebook)."""
+import os, re, sys, glob, subprocess, calendar, datetime as dt
+import numpy as np, cv2, requests
+from PIL import Image, ImageDraw, ImageFont, features
 
-+105
--149
-Lines changed: 105 additions & 149 deletions
-File tree
-Filter files…
-main.py
-Search within code
- 
-‎main.py‎
-+105
--149
-Lines changed: 105 additions & 149 deletions
-Original file line number	Diff line number	Diff line change
-@@ -1,157 +1,113 @@
-import os, shutil
-from datetime import datetime, timezone, timedelta
-import news, ai, render, youtube
-NPT = timezone(timedelta(hours=5, minutes=45))
-TARGET, MINIMUM = 10, 4
-INTRO = os.getenv("INTRO", "0") == "1"   # set INTRO=1 / OUTRO=1 in the workflow to add title/credit cards
-OUTRO = os.getenv("OUTRO", "0") == "1"
-WORK, OUT = "build", "out"
-BS_MONTHS = ["बैशाख", "जेठ", "असार", "साउन", "भदौ", "असोज", "कात्तिक", "मंसिर", "पुस", "माघ", "फागुन", "चैत"]
-DAYS = ["सोमबार", "मंगलबार", "बुधबार", "बिहीबार", "शुक्रबार", "शनिबार", "आइतबार"]
-def nepali_date(now):
-    try:
-        import nepali_datetime
-        b = nepali_datetime.date.from_datetime_date(now.date())
-        return f"{DAYS[now.weekday()]}, {render.nd(b.day)} {BS_MONTHS[b.month - 1]} {render.nd(b.year)}"
-    except Exception:
-        return f"{DAYS[now.weekday()]}, {render.nd(now.strftime('%Y-%m-%d'))}"
-ORDER = ["politics", "accident", "international", "sports"]
-QUOTA = {"politics": 3, "accident": 2, "international": 3, "sports": 2}
-HEAD = {"politics": "राष्ट्रिय / राजनीति", "accident": "दुर्घटना", "international": "अन्तर्राष्ट्रिय", "sports": "खेलकुद"}
-def cat_of(s):
-    c = s.get("category", "politics")
-    return c if c in ORDER else "politics"
-def select(ranked):
-    """Pick 10 stories (politics -> accident -> international -> sports), only ones with a usable photo."""
-    chosen, used = [], set()
-    def take(s):
-        if s["link"] in used:
-            return False
-        used.add(s["link"])
-        p = f"{WORK}/photo_{len(chosen)}.jpg"
-        if news.download_photo(s["image"], p):
-            s["photo"] = p
-            chosen.append(s)
-            return True
-        print("photo failed, skipped:", s["title"])
-        return False
-    for c in ORDER:
-        n = 0
-        for s in ranked:
-            if n >= QUOTA[c] or len(chosen) >= TARGET:
-                break
-            if cat_of(s) == c and s["link"] not in used and take(s):
-                n += 1
-    for s in ranked:  # fill the rest
-        if len(chosen) >= TARGET:
-            break
-        take(s)
-    chosen.sort(key=lambda s: ORDER.index(cat_of(s)))
-    return chosen
-def mmss(sec):
-    return f"{int(sec // 60)}:{int(sec % 60):02d}"
-"""Hamrai Khabar - Nepali news video bot"""
-import os, sys, shutil, datetime as dt
-import news, ai, render, youtube, facebook
-BRAND = os.getenv("BRAND_NAME") or "हाम्रै खबर"
-PRIVACY = (os.getenv("UPLOAD_PRIVACY") or "private").strip().lower()
-MUSIC_VOLUME = float(os.getenv("MUSIC_VOLUME") or "0.045")
-WORK, OUT = "work", "output"
-SLOTS = {   # label, kati news, kati ghanta ko (None = aaja bihan 7 baje dekhi)
-    "morning":   {"label": "बिहानका",  "limit": 10, "hours": 8},
-    "afternoon": {"label": "दिउँसोका", "limit": 10, "hours": 8},
-    "evening":   {"label": "साँझका",   "limit": 20, "hours": None},
+# ------------------------------------------------------------------ config
+W, H, FPS = 1920, 1080, 30
+HOURS, N = 10, 10            # last 10 hrs, 10 news
+MIN_SHOW, TRANS, INTRO = 5.5, 0.8, 3.5
+NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
+OUT = "out"; os.makedirs(OUT, exist_ok=True)
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) HamroChitwanBot"}
+TEST = os.getenv("TEST") == "1"             # offline layout test
+VOICE = os.getenv("VOICE", "1") == "1"      # Nepali voice-over (edge-tts)
+
+FEEDS = {
+    "अनलाइनखबर": ["https://www.onlinekhabar.com/feed"],
+    "सेतोपाटी": ["https://www.setopati.com/feed"],
 }
-DEV = str.maketrans("0123456789", "०१२३४५६७८९")
-def pick_slot(now):
-    s = (os.getenv("SLOT") or "").strip().lower()
-    if s in SLOTS:
-        return s
-    return "morning" if now.hour < 11 else "afternoon" if now.hour < 16 else "evening"
-def stamp(sec):
-    sec = int(sec)
-    return f"{sec // 60:02d}:{sec % 60:02d}"
+CATS = {
+    "politics": ["प्रधानमन्त्री", "राष्ट्रपति", "मन्त्री", "सरकार", "संसद", "कांग्रेस", "एमाले",
+                 "माओवादी", "निर्वाचन", "प्रम", "राजनीति", "नेता", "दल", "सभामुख", "ओली", "देउवा", "प्रचण्ड"],
+    "accident": ["दुर्घटना", "मृत्यु", "मृत", "घाइते", "आगलागी", "बाढी", "पहिरो", "भूकम्प",
+                 "हत्या", "बेपत्ता", "विमान", "बस", "ट्रक", "प्रहरी", "समाज"],
+    "world": ["अमेरिका", "चीन", "भारत", "रुस", "युक्रेन", "इजरायल", "गाजा", "इरान", "बेलायत",
+              "जापान", "ट्रम्प", "मोदी", "संयुक्त राष्ट्र", "पाकिस्तान", "बंगलादेश", "अन्तर्राष्ट्रिय", "विश्व"],
+    "sports": ["क्रिकेट", "फुटबल", "खेल", "खेलाडी", "विश्वकप", "एसियन", "साफ", "गोल", "म्याच", "पदक", "स्वर्ण"],
+}
 
+# ------------------------------------------------------------------ fonts
+def font(size):
+    for p in ["fonts/Mukta-Bold.ttf",
+              "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]:
+        if os.path.exists(p):
+            eng = ImageFont.Layout.RAQM if features.check("raqm") else ImageFont.Layout.BASIC
+            return ImageFont.truetype(p, size, layout_engine=eng)
+    raise SystemExit("font bhetiyena")
 
-def main():
-    shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK); os.makedirs(OUT, exist_ok=True)
-    now = datetime.now(NPT)
-    edition = "बिहानको" if now.hour < 12 else "दिउँसोको" if now.hour < 17 else "साँझको"
-    date_str = nepali_date(now)
-    cands = news.fetch_candidates()
-    if len(cands) < MINIMUM:
-        print("Not enough fresh news with photos; skipping."); return
-    ranked = ai.pick(cands)
-    stories = select(ranked)
-    if len(stories) < MINIMUM:
-        print("Too few stories with usable photos; skipping."); return
-    total = len(stories)
-    # images
-    render.make_transparent(f"{WORK}/clear.png")
-    if INTRO:
-        render.make_intro(f"{WORK}/intro.png", edition, date_str, total)
-    if OUTRO:
-        render.make_outro(f"{WORK}/outro.png", date_str)
-    for i, s in enumerate(stories, 1):
-        render.make_slide(s["photo"], s, i, total, edition, date_str, f"{WORK}/bg_{i}.png", f"{WORK}/ov_{i}.png")
-    render.make_thumb(stories[0]["photo"], stories[0]["headline"], edition, date_str, total, f"{OUT}/thumb.jpg")
-    # narration (like the reference video: news starts directly, no intro/outro card unless INTRO/OUTRO=1)
-    texts, bgs, ovs = [], [], []
-    if INTRO:
-        texts.append(f"नमस्कार! यहाँ {date_str}, {edition} मुख्य {render.nd(total)} समाचार प्रस्तुत छन्।")
-        bgs.append(f"{WORK}/intro.png"); ovs.append(f"{WORK}/clear.png")
-    for i, s in enumerate(stories, 1):
-        texts.append(s["narration"])
-        bgs.append(f"{WORK}/bg_{i}.png"); ovs.append(f"{WORK}/ov_{i}.png")
-    if OUTRO:
-        texts.append("हेर्नुभएकोमा धन्यवाद। थप समाचारका लागि च्यानल सब्स्क्राइब गर्नुहोस्। समाचार स्रोत: अनलाइनखबर र सेतोपाटी।")
-        bgs.append(f"{WORK}/outro.png"); ovs.append(f"{WORK}/clear.png")
-    wavs = [f"{WORK}/narr_{i}.wav" for i in range(len(texts))]
-    print("TTS engine used:", ai.tts_all(texts, wavs))
-    # timeline
-    n = len(texts)
-    off = 1 if INTRO else 0  # index of the first story clip
-    lead = [(0.8 if (INTRO and i == 0) else (render.T + 0.15 if i > 0 else 0.6)) for i in range(n)]
-    tail = [0.6] * n
-    tail[-1] = 3.5 if OUTRO else 1.8
-    durs = [lead[i] + render.wav_dur(wavs[i]) + tail[i] for i in range(n)]
-    starts = [0.0]
-    for i in range(1, n):
-        starts.append(starts[-1] + durs[i - 1] - render.T)
-    total_len = starts[-1] + durs[-1]
-    narr_starts = [starts[i] + lead[i] for i in range(n)]
-    fade_at = ({1} if INTRO else set()) | ({n - 1} if OUTRO else set())
-    clips = []
-    for i in range(n):
-        c = f"{WORK}/clip_{i}.mp4"
-        render.render_clip(bgs[i], ovs[i], durs[i], c, lead[i])
-        clips.append(c)
-    render.build_audio(wavs, narr_starts, starts, total_len, f"{WORK}/mix.wav")
-    video = f"{OUT}/news.mp4"
-    render.build_video(clips, starts, total_len, f"{WORK}/mix.wav", video, fade_at)
-    # description (with credits)
-    lines = [f"{edition} मुख्य {render.nd(total)} समाचार | {date_str}", ""]
-    last = None
-    now = dt.datetime.now(news.NPT)
-    slot = pick_slot(now)
-    cfg = SLOTS[slot]
-    if cfg["hours"]:
-        since = now - dt.timedelta(hours=cfg["hours"])
-    else:
-        since = now.replace(hour=7, minute=0, second=0, microsecond=0)
-    print(f"slot={slot} limit={cfg['limit']} since={since:%Y-%m-%d %H:%M} NPT")
-    shutil.rmtree(WORK, ignore_errors=True)
-    os.makedirs(WORK); os.makedirs(OUT, exist_ok=True)
-    stories = news.get_stories(since.astimezone(dt.timezone.utc), cfg["limit"], WORK)
-    if len(stories) < 3:
-        print("Photo sahit news pugena (3 bhanda kam) - video banaiyena.")
-        return 0
-    n = len(stories)
-    n_txt = str(n).translate(DEV)
-    date_txt = now.strftime("%Y-%m-%d").translate(DEV)
-    # ---- script + voice ----
+# ------------------------------------------------------------------ news
+def toks(s): return set(re.findall(r"[\u0900-\u097F]{2,}", s))
+def sim(a, b):
+    x, y = toks(a), toks(b)
+    return len(x & y) / max(1, len(x | y))
+
+def fetch_news():
+    import feedparser
     items = []
-    intro_text = (f"नमस्कार, {BRAND}मा तपाईंलाई स्वागत छ। {cfg['label']} {n_txt} मुख्य समाचारसहित "
-                  f"हामी उपस्थित छौँ।")
-    outro_text = (f"यतिमै {cfg['label']} समाचार समाप्त गर्दछौँ। थप समाचारका लागि {BRAND}सँगै रहनुहोस्। धन्यवाद।")
-    render.make_card(BRAND, f"{cfg['label']} {n_txt} मुख्य समाचार", date_txt, f"{WORK}/intro.jpg")
-    render.make_card(BRAND, "धन्यवाद", "च्यानल सब्सक्राइब गर्नुहोला", f"{WORK}/outro.jpg")
-    items.append({"photo": f"{WORK}/intro.jpg", "overlay": None, "text": intro_text, "headline": None})
-    for i, s in enumerate(stories):
-        c = cat_of(s)
-        if c != last:
-            lines += ["", f"▶ {HEAD[c]}"]
-            last = c
-        lines += [f"{mmss(starts[i + off])} {s['headline']}", f"   स्रोत: {s['source']} — {s['link']}"]
-    lines += ["", "क्रेडिट:",
-              "समाचार स्रोत: अनलाइनखबर (https://www.onlinekhabar.com) र सेतोपाटी (https://www.setopati.com)",
-              "तस्बिरहरू: सम्बन्धित समाचार स्रोतहरू",
-              "समाचार छनोट, समाचार वाचन (AI आवाज) र भिडियो स्वचालित प्रविधिबाट तयार गरिएको हो।",
-              "", "#नेपाल #समाचार #NepalNews #आजकासमाचार"]
-    desc = "\n".join(lines)
-    title = f"आजका मुख्य {render.nd(total)} समाचार | {edition} समाचार | {date_str}"
-    open(f"{OUT}/description.txt", "w").write(title + "\n\n" + desc)
-    if os.getenv("YT_REFRESH_TOKEN"):
-        youtube.upload(video, f"{OUT}/thumb.jpg", title, desc,
-                       ["Nepal news", "नेपाली समाचार", "आजका समाचार", "Nepali news", "समाचार"])
-        h, narr = ai.write_script(s)
-        print(f"[{i + 1}] {h}")
-        ov = f"{WORK}/ov_{i:02d}.png"
-        render.make_overlay(h, s["source"], ov)
-        items.append({"photo": s["photo"], "overlay": ov, "text": narr, "headline": h})
-    items.append({"photo": f"{WORK}/outro.jpg", "overlay": None, "text": outro_text, "headline": None})
-    for i, it in enumerate(items):
-        it["wav"] = f"{WORK}/voice_{i:02d}.wav"
-        it["dur"] = ai.tts(it["text"], it["wav"])
-    # ---- render ----
-    render.make_transition_frames(f"{WORK}/tr")
-    whoosh = render.find_asset("whoosh.mp3")
-    music = render.find_asset("for news*.mp3", "bg.mp3")
-    print("whoosh:", whoosh, "| music:", music)
-    segs, t, chapters = [], 0.0, []
-    for i, it in enumerate(items):
-        out = f"{WORK}/seg_{i:02d}.mp4"
-        if it["headline"]:
-            chapters.append(f"{stamp(t)} {it['headline']}")
-        t += render.build_segment(it["photo"], it["overlay"], it["wav"], it["dur"], out,
-                                  i == 0, i == len(items) - 1, f"{WORK}/tr", whoosh)
-        segs.append(out)
-    final = f"{OUT}/news.mp4"
-    render.join_with_music(segs, final, music, MUSIC_VOLUME)
-    thumb = f"{OUT}/thumbnail.jpg"
-    render.make_thumbnail(stories[0]["photo"], f"{cfg['label']} {n_txt} मुख्य समाचार", BRAND, thumb)
-    # ---- publish ----
-    title = f"{cfg['label']} {n_txt} मुख्य समाचार | {BRAND} | {date_txt}"
-    desc = (f"{BRAND} - {cfg['label']} मुख्य समाचार ({date_txt})\n\n" + "\n".join(chapters) +
-            "\n\nस्रोत: अनलाइनखबर, सेतोपाटी\n#नेपालीसमाचार #NepalNews #HamraiKhabar")
-    failed = []
-    if all(os.getenv(k) for k in ("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN")):
-        try:
-            youtube.upload(final, title, desc, PRIVACY, thumb, ["नेपाली समाचार", "Nepal news", "Hamrai Khabar"])
-        except Exception as ex:
-            print("YouTube FAILED:", ex); failed.append("youtube")
-    else:
-        print("YouTube secrets (YT_CLIENT_ID / YT_CLIENT_SECRET / YT_REFRESH_TOKEN) chhainan - skip")
-    if os.getenv("FB_PAGE_ID") and os.getenv("FB_PAGE_TOKEN"):
-        try:
-            facebook.upload(final, title, desc, thumb)
-        except Exception as ex:
-            print("Facebook FAILED:", ex); failed.append("facebook")
-    else:
-        print("YT secrets missing -> video saved in out/ only.")
-        print("Facebook secrets chhainan - skip")
-    return 1 if failed else 0
+    for src, urls in FEEDS.items():
+        for u in urls:
+            try:
+                d = feedparser.parse(requests.get(u, headers=UA, timeout=30).content)
+            except Exception as e:
+                print("feed fail", u, e); continue
+            n = max(len(d.entries), 1)
+            for i, e in enumerate(d.entries):
+                if not e.get("published_parsed"): continue
+                pub = dt.datetime.fromtimestamp(calendar.timegm(e.published_parsed), dt.timezone.utc)
+                img = None
+                for m in list(e.get("media_content", [])) + list(e.get("media_thumbnail", [])):
+                    img = m.get("url") or img
+                items.append(dict(src=src, title=re.sub(r"\s+", " ", e.title).strip(), link=e.link, pub=pub,
+                                  tags=" ".join(t.get("term", "") for t in e.get("tags", [])),
+                                  rss_img=img, pos=1 - i / n))
+    return items
 
+def pick(items):
+    now = dt.datetime.now(dt.timezone.utc)
+    pool = [i for i in items if (now - i["pub"]).total_seconds() <= HOURS * 3600]
+    if len(pool) < N:                                    # kam bhaye 24 ghanta samma
+        pool = [i for i in items if (now - i["pub"]).total_seconds() <= 24 * 3600]
+    for a in pool:
+        text = a["title"] + " " + a["tags"]
+        a["cats"] = [c for c, ws in CATS.items() if any(w in text for w in ws)]
+        a["score"] = a["pos"] + (1 if a["cats"] else 0)
+        if any(b["src"] != a["src"] and sim(a["title"], b["title"]) > 0.3 for b in pool):
+            a["score"] += 1.5                            # duita site ma aayeko = famous
+    pool.sort(key=lambda a: -a["score"])
+    chosen = []
+    def add(a):
+        if a not in chosen and not any(sim(a["title"], c["title"]) > 0.5 for c in chosen):
+            chosen.append(a)
+    for cat in CATS:                                     # prati category 2 ota
+        k = 0
+        for a in pool:
+            if cat in a["cats"] and a not in chosen:
+                add(a); k += 1
+            if k == 2: break
+    for a in pool: add(a)
+    return sorted(chosen[:N], key=lambda a: -a["score"])
+
+# ------------------------------------------------------------------ images
+def cover(img, w=W, h=H):
+    ih, iw = img.shape[:2]; s = max(w / iw, h / ih)
+    r = cv2.resize(img, (int(iw * s) + 1, int(ih * s) + 1), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+    y, x = (r.shape[0] - h) // 2, (r.shape[1] - w) // 2
+    return r[y:y + h, x:x + w]
+
+def brand_bg(seed=0):
+    g = np.zeros((H, W, 3), np.uint8)
+    for x in range(W):
+        t = x / W
+        g[:, x] = (int(90 - 50 * t), int(20 + 10 * t), int(130 - 50 * t))
+    return g
+
+def get_image(it):
+    urls = []
+    try:
+        from bs4 import BeautifulSoup
+        m = BeautifulSoup(requests.get(it["link"], headers=UA, timeout=30).text, "html.parser") \
+            .find("meta", property="og:image")
+        if m and m.get("content"): urls.append(m["content"])
+    except Exception as e:
+        print("og:image fail", e)
+    if it.get("rss_img"): urls.append(it["rss_img"])
+    for u in urls:
+        try:
+            im = cv2.imdecode(np.frombuffer(requests.get(u, headers=UA, timeout=30).content, np.uint8), cv2.IMREAD_COLOR)
+            if im is not None and im.shape[1] >= 400: return cover(im)
+        except Exception:
+            pass
+    return brand_bg()
+
+# ------------------------------------------------------------------ overlay (red headline bar, chevrons, logo)
+BX0, BX1, BY0, BY1 = 250, 1670, 950, 1040
+def grad_red(w, h):
+    xs = np.linspace(0, 1, w)[None, :]; ys = np.linspace(0, 1, h)[:, None]
+    mid = 1 - np.abs(xs - 0.5) * 1.1                       # maddhya ma jhilkine
+    r = 120 + 110 * mid + 25 * (1 - ys); r = np.clip(r, 0, 255)
+    a = np.zeros((h, w, 3), np.uint8)
+    a[..., 0] = r; a[..., 1] = 8 + 10 * (1 - ys); a[..., 2] = 12
+    return Image.fromarray(a, "RGB")
+
+def make_overlay(headline, src_tag=None):
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(img)
+    bh, cw = BY1 - BY0, 250
+    # grey-white chevron box (slanted right edge)
+    d.polygon([(BX0, BY0), (BX0 + cw, BY0), (BX0 + cw - 35, BY1), (BX0, BY1)], fill=(236, 236, 236, 255))
+    # red gradient body
+    red = grad_red(BX1 - (BX0 + cw - 35), bh).convert("RGBA")
+    mask = Image.new("L", red.size, 0)
+    ImageDraw.Draw(mask).polygon([(35, 0), (red.width, 0), (red.width, bh), (0, bh)], fill=255)
+    img.paste(red, (BX0 + cw - 35, BY0), mask)
+    # 3 chevrons: red, orange, yellow
+    for k, col in enumerate([(230, 20, 20), (245, 130, 20), (250, 200, 30)]):
+        x = BX0 + 35 + k * 52
+        d.polygon([(x, BY0 + 18), (x + 26, BY0 + 18), (x + 62, BY0 + bh // 2), (x + 26, BY1 - 18), (x, BY1 - 18),
+                   (x + 36, BY0 + bh // 2)], fill=col + (255,))
+    # headline text auto-fit
+    cx = (BX0 + cw + BX1) // 2; avail = BX1 - (BX0 + cw) - 70; size = 56; text = headline
+    while size > 36 and ImageDraw.Draw(img).textlength(text, font=font(size)) > avail: size -= 2
+    f = font(size)
+    while ImageDraw.Draw(img).textlength(text, font=f) > avail and len(text) > 10: text = text[:-2].rstrip() + "…"
+    cy = (BY0 + BY1) // 2 - 4
+    d.text((cx + 2, cy + 3), text, font=f, fill=(0, 0, 0, 150), anchor="mm")
+    d.text((cx, cy), text, font=f, fill=(255, 255, 255, 255), anchor="mm")
+    # logo (top-left)
+    if os.path.exists("Logo.png"):
+        lg = Image.open("Logo.png").convert("RGBA"); s = 120 / lg.height
+        img.alpha_composite(lg.resize((int(lg.width * s), 120)), (40, 30))
+    # source tag (top-right)
+    if src_tag:
+        f2 = font(36); tw = d.textlength(src_tag, font=f2)
+        d.rounded_rectangle((W - tw - 100, 36, W - 36, 100), 14, fill=(200, 0, 0, 230))
+        d.text((W - 68 - tw / 2, 68), src_tag, font=f2, fill=(255, 255, 255, 255), anchor="mm")
+    a = np.asarray(img).astype(np.float32)
+    return a[..., 2::-1].copy(), a[..., 3:4] / 255.0       # BGR, alpha
+
+# ------------------------------------------------------------------ segments + transition
+class Seg:
+    def __init__(self, base, headline, tag, dur):
+        self.base, self.dur = base, dur
+        self.ov, self.a = make_overlay(headline, tag)
+    def frame(self, t):
+        z = 1 + 0.07 * min(t / self.dur, 1)                  # slow zoom (Ken Burns)
+        cw, ch = int(W / z), int(H / z); x, y = (W - cw) // 2, (H - ch) // 2
+        f = cv2.resize(self.base[y:y + ch, x:x + cw], (W, H), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        return (f * (1 - self.a) + self.ov * self.a).astype(np.uint8)
+
+COLS = [(255, 27, 106), (255, 124, 74), (208, 255, 125), (224, 255, 192)]   # purple, blue, mint, pale
+def transition(old, new, p):
+    p = p * p * (3 - 2 * p); S = 640; bw = S // 4
+    L = int(W - p * (W + S)); out = old.copy()
+    if L + S < W: out[:, max(L + S, 0):] = new[:, max(L + S, 0):]
+    for i, c in enumerate(COLS):
+        a, b = max(L + i * bw, 0), min(L + (i + 1) * bw, W)
+        if a < b: out[:, a:b] = c
+    return out
+
+# ------------------------------------------------------------------ voice
+def probe(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    return float(r.stdout.strip() or 0)
+
+def tts(text, path):
+    r = subprocess.run(["edge-tts", "--voice", "ne-NP-SagarNeural", "--text", text, "--write-media", path],
+                       capture_output=True)
+    return r.returncode == 0 and os.path.exists(path) and probe(path) > 0
+
+# ------------------------------------------------------------------ build
+def build(news, greeting):
+    segs, voices, t0 = [], [], 0.0
+    plan = [dict(title=greeting, tag=None, img=brand_bg(), say=greeting, dur=INTRO)] + \
+           [dict(title=n["title"], tag="स्रोत: " + n["src"], img=None, say=n["title"], dur=MIN_SHOW, n=n) for n in news]
+    for k, p in enumerate(plan):
+        vp = f"{OUT}/v{k}.mp3"
+        if VOICE and not TEST and tts(p["say"], vp):
+            p["dur"] = max(p["dur"], probe(vp) + 0.9); voices.append((vp, t0 + 0.35))
+        img = p["img"] if p["img"] is not None else (get_image(p["n"]) if not TEST else brand_bg())
+        segs.append((t0, Seg(img, p["title"], p["tag"], p["dur"])))
+        t0 += p["dur"] - TRANS
+    total = t0 + TRANS
+    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-"]
+    flt, labels, idx = [], [], 1
+    for vp, st in voices:
+        cmd += ["-i", vp]; ms = int(st * 1000)
+        flt.append(f"[{idx}:a]adelay={ms}|{ms},aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]"); labels.append(f"[a{idx}]"); idx += 1
+    music = next(iter(glob.glob("music.mp3")), None)
+    if music:
+        cmd += ["-stream_loop", "-1", "-i", music]
+        flt.append(f"[{idx}:a]volume=0.12,aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]"); labels.append(f"[a{idx}]"); idx += 1
+    cmd += ["-t", f"{total:.2f}"]
+    if labels:
+        flt.append("".join(labels) + f"amix=inputs={len(labels)}:normalize=0:duration=longest,afade=t=out:st={total-1.5:.2f}:d=1.5[aout]")
+        cmd += ["-filter_complex", ";".join(flt), "-map", "0:v", "-map", "[aout]", "-c:a", "aac", "-b:a", "160k"]
+    cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", f"{OUT}/news.mp4"]
+    ff = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    for fi in range(int(total * FPS)):
+        T = fi / FPS
+        act = [(s0, s) for s0, s in segs if s0 <= T < s0 + s.dur]
+        if len(act) >= 2:
+            (a0, a), (b0, b) = act[0], act[-1]
+            fr = transition(a.frame(T - a0), b.frame(T - b0), min((T - b0) / TRANS, 1))
+        else:
+            s0, s = act[0] if act else segs[-1]; fr = s.frame(min(T - s0, s.dur))
+        ff.stdin.write(fr.tobytes())
+    ff.stdin.close(); ff.wait()
+    return f"{OUT}/news.mp4"
+
+# ------------------------------------------------------------------ facebook
+def post_facebook(path, news, greeting):
+    pid, tok = os.environ["FB_PAGE_ID"], os.environ["FB_PAGE_TOKEN"]
+    lines = [f"{greeting}", ""] + [f"{i}. {n['title']}" for i, n in enumerate(news, 1)] + \
+            ["", "स्रोत: अनलाइनखबर, सेतोपाटी", "#हाम्रोचितवन #नेपालीसमाचार"]
+    with open(path, "rb") as f:
+        r = requests.post(f"https://graph-video.facebook.com/v19.0/{pid}/videos",
+                          data={"access_token": tok, "title": greeting, "description": "\n".join(lines)},
+                          files={"source": f}, timeout=1800)
+    print(r.status_code, r.text); r.raise_for_status()
 
 if __name__ == "__main__":
-    main()
-    sys.exit(main())
+    hr = dt.datetime.now(NPT).hour
+    greeting = "शुभ प्रभात ! आजका मुख्य समाचार" if hr < 12 else "शुभ सन्ध्या ! आजका मुख्य समाचार"
+    if TEST:
+        news = [dict(title=f"परीक्षण समाचार शीर्षक नम्बर {i} — यो एउटा लामो हेडलाइन हो", src="अनलाइनखबर") for i in range(1, 4)]
+    else:
+        news = pick(fetch_news())
+        if not news: sys.exit("news bhetiyena")
+    video = build(news, greeting)
+    if not TEST: post_facebook(video, news, greeting)
