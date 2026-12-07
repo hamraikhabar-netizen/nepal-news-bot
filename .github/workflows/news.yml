@@ -1,14 +1,9 @@
-name: News Video (7 AM / 7 PM)
-
+name: news-video
 on:
   schedule:
-    - cron: "30 0 * * *"    # 06:15 AM Nepal -> video scheduled for 7:00 AM
-    - cron: "30 12 * * *"   # 06:15 PM Nepal -> video scheduled for 7:00 PM
+    - cron: "15 1 * * *"    # 07:00 Nepal time
+    - cron: "15 13 * * *"   # 19:00 Nepal time
   workflow_dispatch:
-    inputs:
-      no_post:
-        description: "1 = only make video, do not post to Facebook"
-        default: "0"
 
 jobs:
   build:
@@ -16,32 +11,23 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Install tools
+      - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libraqm0 libfribidi0
-          pip install requests feedparser pillow numpy edge-tts nepali-datetime
-
-      - name: Make and post video
+          sudo apt-get install -y ffmpeg libraqm0 libfribidi0 libharfbuzz0b fonts-noto-core
+          mkdir -p fonts
+          curl -fL -o fonts/Mukta-Bold.ttf https://github.com/google/fonts/raw/main/ofl/mukta/Mukta-Bold.ttf || true
+          pip install requests feedparser beautifulsoup4 numpy opencv-python-headless pillow edge-tts
+      - name: Make video and post to Facebook
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
-          MAX_AGE_HOURS: "10"
-          MAX_STORIES: "10"
-          MUSIC_VOLUME: ${{ vars.MUSIC_VOLUME }}
-          NO_POST: ${{ github.event.inputs.no_post || '0' }}
         run: python main.py
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: video
-          path: work/final.mp4
-          retention-days: 3
+          name: news-video
+          path: out/news.mp4
