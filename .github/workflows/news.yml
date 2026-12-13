@@ -12,12 +12,13 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core libraqm0 libfribidi0
-      - run: pip install pillow requests feedparser
+      - run: pip install pillow requests feedparser numpy edge-tts
       - run: python news_bot.py --post
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
           PEXELS_KEY: ${{ secrets.PEXELS_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: video, path: news.mp4, if-no-files-found: ignore}
