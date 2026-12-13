@@ -1,5 +1,5 @@
 """Auto Khabar: RSS -> animated video -> Facebook Page (7 AM / 7 PM Nepal time)."""
-import calendar, html, os, random, re, subprocess, sys, time
+import calendar, html, io, os, random, re, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -57,6 +57,9 @@ def fetch():
             cat = classify(title, " ".join(t.get("term", "") for t in e.get("tags", [])))
             if cat:
                 pool[cat].append(dict(title=title, link=e.get("link", ""), source=source, cat=cat))
+    for cat, news in pool.items():  # dui source palai-palo
+        groups = [[x for x in news if x["source"] == s] for s in FEEDS]
+        pool[cat] = [g[i] for i in range(len(news)) for g in groups if i < len(g)]
     picked, extra = [], []
     for cat in ["राजनीति", "दुर्घटना", "अन्तर्राष्ट्रिय", "खेलकुद"]:
         n = CATS[cat][0]
@@ -65,13 +68,38 @@ def fetch():
     return (picked + extra)[:10]
 
 
-def background(cat, color):
-    """photos/<category>/ ma AAFNAI photo rakhe tyo, natra gradient."""
-    folder = Path("photos") / cat
-    files = [f for f in folder.glob("*") if f.suffix.lower() in (".jpg", ".jpeg", ".png")]
-    bw, bh = int(W * 1.12), int(H * 1.12)
+def pick_photo(cat, title):
+    """1) photos/library/ (file naam = shabda, e.g. ओली.jpg) 2) photos/<category>/ 3) Pexels"""
+    ok = (".jpg", ".jpeg", ".png")
+    for f in Path("photos/library").glob("*"):
+        if f.suffix.lower() in ok and f.stem.split("_")[0] in title:
+            return f
+    files = [f for f in Path("photos", cat).glob("*") if f.suffix.lower() in ok]
     if files:
-        im = Image.open(random.choice(files)).convert("RGB")
+        return random.choice(files)
+    key = os.environ.get("PEXELS_KEY")
+    if not key:
+        return None
+    query = {"राजनीति": "Nepal government building", "दुर्घटना": "ambulance emergency",
+             "अन्तर्राष्ट्रिय": "world flags", "खेलकुद": "stadium sports"}[cat]
+    try:
+        r = requests.get("https://api.pexels.com/v1/search", headers={"Authorization": key},
+                         params={"query": query, "orientation": "landscape", "per_page": 30}, timeout=30)
+        r.raise_for_status()
+        url = random.choice(r.json()["photos"])["src"]["large2x"]
+        img = requests.get(url, timeout=60)
+        img.raise_for_status()
+        return io.BytesIO(img.content)
+    except (requests.RequestException, IndexError, KeyError) as e:
+        print("Pexels error:", e)
+        return None
+
+
+def background(cat, color, title):
+    bw, bh = int(W * 1.12), int(H * 1.12)
+    photo = pick_photo(cat, title)
+    if photo:
+        im = Image.open(photo).convert("RGB")
         s = max(bw / im.width, bh / im.height)
         im = im.resize((int(im.width * s) + 1, int(im.height * s) + 1))
         x, y = (im.width - bw) // 2, (im.height - bh) // 2
@@ -111,26 +139,22 @@ def news_frame(bg, item, num, t, dur):
     x, y = (bg.width - cw) / 2, (bg.height - ch) / 2
     im = bg.resize((W, H), Image.BILINEAR, box=(x, y, x + cw, y + ch))
     d = ImageDraw.Draw(im)
-    color = CATS[item["cat"]][1]
-    size = 44
-    while size > 22 and d.textlength(item["title"], font=font(size)) > W - 230:
+    size = 34
+    while size > 22 and d.textlength(item["title"], font=font(size)) > W - 320:
         size -= 2
     title = item["title"]
-    while d.textlength(title, font=font(size)) > W - 230:
+    while d.textlength(title, font=font(size)) > W - 320:
         title = title.rsplit(" ", 1)[0].rstrip("…") + "…"
-    off = int((1 - ease((t - .4) / .6)) * -W)
-    d.rectangle((off + 50, 575, off + W - 50, 655), fill=(200, 16, 46))
-    d.rectangle((off + 50, 575, off + 160, 655), fill="white")
+    bar = int(d.textlength(title, font=font(size))) + 150
+    left = (W - bar) // 2 + int((1 - ease((t - .4) / .6)) * -W)
+    d.rectangle((left, 636, left + bar, 696), fill=(200, 16, 46))
+    d.rectangle((left, 636, left + 105, 696), fill="white")
     for i, c in enumerate([(245, 190, 0), (235, 110, 0), (200, 16, 46)]):
-        a = off + 65 + i * 28
-        d.polygon([(a, 590), (a + 18, 590), (a + 36, 615), (a + 18, 640), (a, 640), (a + 18, 615)], fill=c)
-    d.text((off + 185, 615), title, font=font(size), fill="white", anchor="lm")
-    d.rectangle((off + 50, 525, off + 330, 575), fill=color)
-    d.text((off + 190, 550), f"{num}. {item['cat']}", font=font(26), fill="white", anchor="mm")
-    d.text((W - 55, 678), f"स्रोत: {item['source']}", font=font(22), fill="white",
+        a = left + 12 + i * 27
+        d.polygon([(a, 648), (a + 14, 648), (a + 30, 666), (a + 14, 684), (a, 684), (a + 16, 666)], fill=c)
+    d.text((left + 105 + (bar - 105) / 2, 666), title, font=font(size), fill="white", anchor="mm")
+    d.text((W - 20, 25), f"स्रोत: {item['source']}", font=font(18), fill="white",
            anchor="rm", stroke_width=2, stroke_fill="black")
-    d.text((40, 40), PAGE_NAME, font=font(32), fill="white", anchor="lm",
-           stroke_width=3, stroke_fill="black")
     wipe(im, t, dur)
     return im
 
@@ -169,8 +193,8 @@ def make_video(items, when, out="news.mp4"):
 
     scene(4, lambda t, d: title_frame(f"{label} मुख्य खबर", f"{PAGE_NAME}  |  {when:%Y-%m-%d}", t, d))
     for i, item in enumerate(items, 1):
-        bg = background(item["cat"], CATS[item["cat"]][1])
-        scene(7, lambda t, d: news_frame(bg, item, i, t, d))
+        bg = background(item["cat"], CATS[item["cat"]][1], item["title"])
+        scene(10, lambda t, d: news_frame(bg, item, i, t, d))
     scene(4, lambda t, d: title_frame("धन्यवाद", "थप खबरका लागि Like, Follow र Share गर्नुहोस्", t, d))
     p.stdin.close()
     if p.wait():
