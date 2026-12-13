@@ -1,29 +1,21 @@
-Ron News Reels — Setopati + Onlinekhabar
-This workflow builds a 16:9 Nepali news video in the visual style of the supplied reference:
-full-screen original article photographs
-red lower-third headline strap
-yellow/white chevrons
-gentle zoom motion and cross-fade transitions
-Nepali male narration
-story order: National → Accidents/Disasters → International → Sports
-News selection
-Only Setopati and Onlinekhabar RSS feeds are used.
-Only stories published in the previous 10 hours are eligible.
-The original article page's Open Graph photo is used; items without a usable photo are skipped.
-Up to 10 stories are included.
-Gemini free-tier is optional for short narration. If it is unavailable, the program uses the RSS excerpt/headline.
-Edge TTS (ne-NP-SagarNeural) provides the Nepali narration.
-GitHub Secrets
-Repository → Settings → Secrets and variables → Actions → New repository secret:
-YT_CLIENT_ID
-YT_CLIENT_SECRET
-YT_REFRESH_TOKEN
-GEMINI_API_KEY (optional; use only a free-tier key)
-The YouTube upload uses the existing OAuth refresh token. UPLOAD_PRIVACY can be set as a repository variable; default is private.
-Install
-Replace main.py, requirements.txt, and .github/workflows/reels.yml with the files in this package. Then run: Actions → Ron News Reels - Daily News Video → Run workflow.
-Scheduled upload: daily at 7:00 PM Nepal time.
+Hamraikhabar Facebook News Video update
+This package is intended for the existing repository: hamraikhabar-netizen/nepal-news-bot
+Replace only:
+news_bot.py
+.github/workflows/news.yml
+Keep your existing facebook.py, youtube.py, news.py, render.py, logo, fonts, and existing repository files.
+What it does
+Reads only Onlinekhabar and Setopati RSS.
+Selects stories published within the previous 10 hours.
+Uses the original article's og:image; no Pexels/stock-image fallback.
+Skips stories if the original article image cannot be downloaded.
+Up to 10 stories, ordered: National → Accident/Disaster → International → Sports.
+Uses the visual style from the reference video: full-screen image, red lower-third, yellow/orange/white chevrons, diagonal navy/red wipe, subtle zoom.
+Nepali narration uses the existing Edge TTS Nepali voice setting (ne-NP-HemkalaNeural).
+Schedules upload to the already connected Facebook Page using the existing FB_PAGE_ID and FB_PAGE_TOKEN secrets.
 Important
-YouTube API quota and Gemini free-tier availability are controlled by Google and can change. No paid API or paid hosting is configured here.
-Publisher RSS/article HTML can change, so an article may be skipped if its date or image cannot be read.
-The video is uploaded as Private by default. Change UPLOAD_PRIVACY only when ready to publish publicly.
+Keep the existing GitHub Actions secrets FB_PAGE_ID and FB_PAGE_TOKEN. Do not paste tokens into code.
+Workflow retains the existing 7 AM and 7 PM Nepal-time publication slots.
+A Facebook Page video is scheduled for the next slot by the Python script.
+RSS/article page structure may change. If a publisher's article date or og:image is unavailable, that item is skipped.
+This code has not yet been run against your live Facebook Page. Test with workflow_dispatch first.
