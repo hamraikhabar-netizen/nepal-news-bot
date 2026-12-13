@@ -1,34 +1,22 @@
-name: news-video
+name: auto-khabar
 on:
   schedule:
-    - cron: "15 1 * * *"    # 07:00 Nepal time
-    - cron: "15 13 * * *"   # 19:00 Nepal time
+    - cron: "15 23 * * *"   # 5:00 AM Nepal -> 7 AM ma publish
+    - cron: "15 11 * * *"   # 5:00 PM Nepal -> 7 PM ma publish
   workflow_dispatch:
-
 jobs:
-  build:
+  news:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg libraqm0 libfribidi0 libharfbuzz0b fonts-noto-core
-          mkdir -p fonts
-          curl -fL -o fonts/Mukta-Bold.ttf https://github.com/google/fonts/raw/main/ofl/mukta/Mukta-Bold.ttf || true
-          pip install requests feedparser beautifulsoup4 numpy opencv-python-headless pillow edge-tts
-      - name: Make video and post to Facebook
+        with: {python-version: "3.12"}
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core libraqm0 libfribidi0
+      - run: pip install pillow requests feedparser
+      - run: python news_bot.py --post
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
-        run: python main.py
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: news-video
-          path: out/news.mp4
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        with: {name: video, path: news.mp4, if-no-files-found: ignore}
