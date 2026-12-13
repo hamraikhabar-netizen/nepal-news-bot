@@ -1,9 +1,9 @@
 """Auto Khabar: RSS -> animated video -> Facebook Page (7 AM / 7 PM Nepal time)."""
-import calendar, html, io, os, random, re, subprocess, sys, time
+import asyncio, calendar, html, io, os, random, re, subprocess, sys, time, wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import feedparser, requests
+import feedparser, numpy as np, requests
 from PIL import Image, ImageDraw, ImageFont, features
 
 # ====== SETTINGS ======
@@ -95,6 +95,74 @@ def pick_photo(cat, title):
         return None
 
 
+def shorten(title):
+    """chhoto headline: ANTHROPIC_API_KEY bhaye AI le, natra niyam anusar"""
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if key:
+        try:
+            r = requests.post("https://api.anthropic.com/v1/messages", timeout=60,
+                headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+                json={"model": "claude-haiku-5-5", "max_tokens": 200, "messages": [{"role": "user", "content":
+                      "यो समाचार शीर्षकलाई बढीमा ८ शब्दको सरल, बुझिने नेपाली शीर्षक बनाऊ। "
+                      "नयाँ तथ्य नथप। शीर्षक मात्र लेख: " + title}]})
+            r.raise_for_status()
+            text = "".join(c.get("text", "") for c in r.json()["content"]).strip().splitlines()
+            if text:
+                return text[0]
+        except (requests.RequestException, KeyError) as e:
+            print("Headline error:", e)
+    first = re.split(r"[:|।]", title)[0].strip()
+    if len(first.split()) >= 4:
+        title = first
+    words = title.split()
+    return title if len(words) <= 10 else " ".join(words[:10]) + "…"
+
+
+SR = 44100
+
+
+def speak(text, name):
+    """Nepali aawaj (edge-tts, free). Fail bhaye chupchap."""
+    try:
+        import edge_tts
+        asyncio.run(edge_tts.Communicate(text, "ne-NP-HemkalaNeural").save(name))
+        return load_audio(name)
+    except Exception as e:
+        print("Voice error:", e)
+        return np.zeros(0, np.float32)
+
+
+def load_audio(path):
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "f32le", "-ac", "1",
+                          "-ar", str(SR), "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.float32)
+
+
+def build_audio(voices, durations, out="mix.wav"):
+    total = int(sum(durations) * SR)
+    if os.path.exists("music.mp3"):
+        mix = np.resize(load_audio("music.mp3"), total) * .12
+    else:  # aafai banaeko news beat: copyright chhaina
+        beat = np.zeros(SR * 2, np.float32)
+        t = np.arange(SR // 4) / SR
+        for i, f in enumerate([110, 110, 165, 110, 147, 110, 165, 196]):
+            beat[i * SR // 4:(i + 1) * SR // 4] = np.sin(2 * np.pi * f * t) * np.exp(-t * 14)
+        mix = np.resize(beat, total) * .12
+    start = 0
+    t = np.arange(int(SR * .5)) / SR
+    noise = np.convolve(np.random.uniform(-1, 1, len(t)), np.ones(12) / 12, "same")
+    whoosh = (noise * np.sin(np.pi * t / .5) ** 2 * .9).astype(np.float32)
+    for voice, dur in zip(voices, durations):
+        for clip, at in ((whoosh, start), (voice, start + int(.6 * SR))):
+            n = min(len(clip), total - at)
+            mix[at:at + n] += clip[:n]
+        start += int(dur * SR)
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
+        w.writeframes((np.clip(mix, -1, 1) * 32767).astype(np.int16).tobytes())
+    return out
+
+
 def background(cat, color, title):
     bw, bh = int(W * 1.12), int(H * 1.12)
     photo = pick_photo(cat, title)
@@ -140,9 +208,9 @@ def news_frame(bg, item, num, t, dur):
     im = bg.resize((W, H), Image.BILINEAR, box=(x, y, x + cw, y + ch))
     d = ImageDraw.Draw(im)
     size = 34
-    while size > 22 and d.textlength(item["title"], font=font(size)) > W - 320:
+    while size > 22 and d.textlength(item["short"], font=font(size)) > W - 320:
         size -= 2
-    title = item["title"]
+    title = item["short"]
     while d.textlength(title, font=font(size)) > W - 320:
         title = title.rsplit(" ", 1)[0].rstrip("…") + "…"
     bar = int(d.textlength(title, font=font(size))) + 150
@@ -177,25 +245,28 @@ def title_frame(line1, line2, t, dur):
 
 def make_video(items, when, out="news.mp4"):
     label = "बिहानी" if when.hour < 12 else "साँझको"
+    for item in items:
+        item["short"] = shorten(item["title"])
+    voices = [speak(f"{label} मुख्य खबर", "v0.mp3")]
+    voices += [speak(x["short"].rstrip("…"), f"v{i}.mp3") for i, x in enumerate(items, 1)]
+    voices.append(np.zeros(0, np.float32))
+    durations = [max(low, int((len(v) / SR + 1.3) * FPS + 1) / FPS)
+                 for v, low in zip(voices, [4] + [6] * len(items) + [4])]
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-"]
-    if os.path.exists("music.mp3"):  # copyright-free music matra
-        cmd += ["-stream_loop", "-1", "-i", "music.mp3"]
-    else:
-        cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
-    cmd += ["-shortest", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", out]
+           "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-i", build_audio(voices, durations),
+           "-shortest", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-ar", "44100", out]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
     def scene(dur, draw):
-        for n in range(int(dur * FPS)):
+        for n in range(round(dur * FPS)):
             p.stdin.write(draw(n / FPS, dur).tobytes())
 
-    scene(4, lambda t, d: title_frame(f"{label} मुख्य खबर", f"{PAGE_NAME}  |  {when:%Y-%m-%d}", t, d))
+    scene(durations[0], lambda t, d: title_frame(f"{label} मुख्य खबर", f"{PAGE_NAME}  |  {when:%Y-%m-%d}", t, d))
     for i, item in enumerate(items, 1):
         bg = background(item["cat"], CATS[item["cat"]][1], item["title"])
-        scene(10, lambda t, d: news_frame(bg, item, i, t, d))
-    scene(4, lambda t, d: title_frame("धन्यवाद", "थप खबरका लागि Like, Follow र Share गर्नुहोस्", t, d))
+        scene(durations[i], lambda t, d: news_frame(bg, item, i, t, d))
+    scene(durations[-1], lambda t, d: title_frame("धन्यवाद", "थप खबरका लागि Like, Follow र Share गर्नुहोस्", t, d))
     p.stdin.close()
     if p.wait():
         sys.exit("ffmpeg fail bhayo")
