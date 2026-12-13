@@ -1,305 +1,336 @@
-"""Auto Khabar: RSS -> animated video -> Facebook Page (7 AM / 7 PM Nepal time)."""
-import asyncio, calendar, html, io, os, random, re, subprocess, sys, time, wave
-from datetime import datetime, timedelta, timezone
+# Hamraikhabar Nepal News Bot
+# Reference style: full-frame news photos/video, red lower-third, yellow/white chevrons,
+# navy/red diagonal wipe transition, slow zoom, Nepali narration, scheduled Facebook Page upload.
+
+import os, re, sys, time, html, json, calendar, asyncio, subprocess, io
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urljoin
 
-import feedparser, numpy as np, requests
-from PIL import Image, ImageDraw, ImageFont, features
+import requests, feedparser, numpy as np
+from bs4 import BeautifulSoup
+from PIL import Image, ImageDraw, ImageFont, ImageOps, features
 
-# ====== SETTINGS ======
-PAGE_NAME = "हाम्रो खबर"          # aafno page ko naam
-FEEDS = {"अनलाइनखबर": "https://www.onlinekhabar.com/feed",
-         "सेतोपाटी": "https://www.setopati.com/feed"}
+# ---------------- USER SETTINGS ----------------
+PAGE_NAME = os.getenv("PAGE_NAME", "हाम्रो खबर")
+LOOKBACK_HOURS = int(os.getenv("LOOKBACK_HOURS", "10"))
+MAX_STORIES = int(os.getenv("MAX_STORIES", "10"))
 W, H, FPS = 1280, 720, 25
 NPT = timezone(timedelta(hours=5, minutes=45))
-# category: (kati ota, rang, keywords)
-CATS = {
-    "दुर्घटना": (2, (230, 110, 0), "दुर्घटना मृत्यु ज्यान घाइते पहिरो बाढी आगलागी भूकम्प"),
-    "खेलकुद": (2, (0, 140, 80), "खेल क्रिकेट फुटबल एनपीएल विश्वकप गोल विकेट"),
-    "अन्तर्राष्ट्रिय": (2, (30, 90, 200), "अन्तर्राष्ट्रिय विश्व अमेरिका भारत चीन रुस युक्रेन इरान इजरायल ट्रम्प"),
-    "राजनीति": (4, (200, 16, 46), "राजनीति प्रधानमन्त्री मन्त्री संसद सरकार कांग्रेस एमाले माओवादी रास्वपा निर्वाचन पार्टी"),
-}
-FONT_DIRS = ["/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
-             "fonts/NotoSansDevanagari-Bold.ttf"]
+VOICE = os.getenv("EDGE_VOICE", "ne-NP-HemkalaNeural")
+SPEECH_RATE = os.getenv("SPEECH_RATE", "+0%")
+WORK = Path("work")
+WORK.mkdir(exist_ok=True)
 
+FEEDS = [
+    ("अनलाइनखबर", "https://www.onlinekhabar.com/feed"),
+    ("सेतोपाटी", "https://www.setopati.com/feed"),
+]
+HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
+
+# User-requested order. Accident matching is checked before sports/world.
+CATEGORY_ORDER = ["राष्ट्रिय समाचार", "दुर्घटना तथा विपद्", "अन्तर्राष्ट्रिय समाचार", "खेलकुद"]
+ACCIDENT = """दुर्घटना सडक दुर्घटना बस दुर्घटना मोटरसाइकल ठक्कर ट्रक आगलागी आगो डुबेर डुबान पहिरो बाढी भूकम्प
+विमान दुर्घटना हेलिकप्टर दुर्घटना मृत्यु घाइते उद्धार विस्फोट चट्याङ करन्ट हराइरहेका बेपत्ता"""
+SPORTS = """खेलकुद क्रिकेट फुटबल भलिबल बास्केटबल विश्वकप आईसीसी एन्फा क्यान गोल विकेट ओलम्पिक खेलाडी
+लिग प्रतियोगिता टेनिस कबड्डी म्याराथन एनपीएल"""
+WORLD = """अन्तर्राष्ट्रिय विदेश विश्व अमेरिका भारत चीन पाकिस्तान बंगलादेश श्रीलंका रुस रूस युक्रेन इजरायल
+इरान गाजा प्यालेस्टाइन जापान दक्षिण कोरिया बेलायत फ्रान्स जर्मनी संयुक्त राष्ट्र ट्रम्प पुटिन मोदी"""
+
+def log(*x):
+    print(datetime.now(timezone.utc).isoformat(), *x, flush=True)
 
 def font(size):
-    for p in FONT_DIRS:
+    paths = [
+        "fonts/NotoSansDevanagari-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ]
+    for p in paths:
         if os.path.exists(p):
-            return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM)
-    sys.exit("NotoSansDevanagari-Bold.ttf font bhetiena")
+            return ImageFont.truetype(p, size, layout_engine=ImageFont.Layout.RAQM if features.check("raqm") else ImageFont.Layout.BASIC)
+    raise RuntimeError("Nepali font not found. Keep fonts/NotoSansDevanagari-Bold.ttf in repository.")
 
+def clean(s):
+    return re.sub(r"\s+", " ", html.unescape(BeautifulSoup(str(s or ""), "html.parser").get_text(" ", strip=True))).strip()
 
-def classify(title, tags):
-    text = title + " " + tags
-    for name, (_, _, words) in CATS.items():
-        if any(w in text for w in words.split()):
-            return name
+def published_time(entry):
+    stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+    if stamp:
+        return datetime.fromtimestamp(calendar.timegm(stamp), tz=timezone.utc)
     return None
 
+def classify(title, body):
+    t = (title + " " + body).lower()
+    if any(x.lower() in t for x in ACCIDENT.split()):
+        return "दुर्घटना तथा विपद्"
+    if any(x.lower() in t for x in SPORTS.split()):
+        return "खेलकुद"
+    if any(x.lower() in t for x in WORLD.split()):
+        return "अन्तर्राष्ट्रिय समाचार"
+    return "राष्ट्रिय समाचार"
 
-def fetch():
-    cutoff = time.time() - 14 * 3600
-    pool, seen = {c: [] for c in CATS}, set()
-    for source, url in FEEDS.items():
-        try:
-            r = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0 NewsBot"})
-            r.raise_for_status()
-        except requests.RequestException as e:
-            print("Feed error:", source, e)
-            continue
-        for e in feedparser.parse(r.content).entries:
-            title = " ".join(html.unescape(e.get("title", "")).split())
-            stamp = e.get("published_parsed")
-            if not title or title in seen or (stamp and calendar.timegm(stamp) < cutoff):
-                continue
-            seen.add(title)
-            cat = classify(title, " ".join(t.get("term", "") for t in e.get("tags", [])))
-            if cat:
-                pool[cat].append(dict(title=title, link=e.get("link", ""), source=source, cat=cat))
-    for cat, news in pool.items():  # dui source palai-palo
-        groups = [[x for x in news if x["source"] == s] for s in FEEDS]
-        pool[cat] = [g[i] for i in range(len(news)) for g in groups if i < len(g)]
-    picked, extra = [], []
-    for cat in ["राजनीति", "दुर्घटना", "अन्तर्राष्ट्रिय", "खेलकुद"]:
-        n = CATS[cat][0]
-        picked += pool[cat][:n]
-        extra += pool[cat][n:]
-    return (picked + extra)[:10]
-
-
-def pick_photo(cat, title):
-    """1) photos/library/ (file naam = shabda, e.g. ओली.jpg) 2) photos/<category>/ 3) Pexels"""
-    ok = (".jpg", ".jpeg", ".png")
-    for f in Path("photos/library").glob("*"):
-        if f.suffix.lower() in ok and f.stem.split("_")[0] in title:
-            return f
-    files = [f for f in Path("photos", cat).glob("*") if f.suffix.lower() in ok]
-    if files:
-        return random.choice(files)
-    key = os.environ.get("PEXELS_KEY")
-    if not key:
-        return None
-    query = {"राजनीति": "Nepal government building", "दुर्घटना": "ambulance emergency",
-             "अन्तर्राष्ट्रिय": "world flags", "खेलकुद": "stadium sports"}[cat]
+def read_article(url):
+    """Original article Open Graph photo + article text; no stock/third-party image fallback."""
     try:
-        r = requests.get("https://api.pexels.com/v1/search", headers={"Authorization": key},
-                         params={"query": query, "orientation": "landscape", "per_page": 30}, timeout=30)
+        r = requests.get(url, headers=HEADERS, timeout=30)
         r.raise_for_status()
-        url = random.choice(r.json()["photos"])["src"]["large2x"]
-        img = requests.get(url, timeout=60)
-        img.raise_for_status()
-        return io.BytesIO(img.content)
-    except (requests.RequestException, IndexError, KeyError) as e:
-        print("Pexels error:", e)
-        return None
+        soup = BeautifulSoup(r.text, "html.parser")
+        image = ""
+        for selector in ['meta[property="og:image"]', 'meta[name="twitter:image"]']:
+            tag = soup.select_one(selector)
+            if tag and tag.get("content"):
+                image = urljoin(url, tag["content"])
+                break
+        paras = []
+        for p in soup.select("article p, .entry-content p, .content p, .news-content p"):
+            tx = clean(p.get_text(" ", strip=True))
+            if len(tx) > 35:
+                paras.append(tx)
+            if sum(map(len, paras)) > 2600:
+                break
+        return image, " ".join(paras)[:3000]
+    except Exception as e:
+        log("Article fetch error:", url, str(e)[:160])
+        return "", ""
 
+def download_photo(url, out):
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=35)
+        r.raise_for_status()
+        im = Image.open(io.BytesIO(r.content)).convert("RGB")
+        if im.width < 480 or im.height < 270:
+            return False
+        # Remove a thin edge only; keep the original news image.
+        im = ImageOps.fit(im, (1280, 720), method=Image.Resampling.LANCZOS, centering=(0.5, 0.45))
+        im.save(out, quality=93)
+        return True
+    except Exception as e:
+        log("Photo skipped:", str(e)[:140])
+        return False
+
+def fetch_news():
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
+    pools = {c: [] for c in CATEGORY_ORDER}
+    seen = set()
+    for source, feed_url in FEEDS:
+        try:
+            res = requests.get(feed_url, headers=HEADERS, timeout=30)
+            res.raise_for_status()
+            parsed = feedparser.parse(res.content)
+        except Exception as e:
+            log("RSS error:", source, str(e)[:180])
+            continue
+        for entry in parsed.entries:
+            title, link = clean(entry.get("title")), entry.get("link", "")
+            stamp = published_time(entry)
+            if not title or not link or not stamp or stamp < cutoff or stamp > datetime.now(timezone.utc) + timedelta(minutes=10):
+                continue
+            key = re.sub(r"\W+", "", title.lower())
+            if key in seen:
+                continue
+            image_url, body = read_article(link)
+            if not image_url:
+                log("No original article photo; skipped:", title[:90])
+                continue
+            photo_path = WORK / f"photo_{len(seen):03d}.jpg"
+            if not download_photo(image_url, photo_path):
+                continue
+            seen.add(key)
+            rss_summary = clean(entry.get("summary", ""))
+            cat = classify(title, body or rss_summary)
+            pools[cat].append({
+                "title": title, "body": body or rss_summary, "source": source,
+                "link": link, "photo": str(photo_path), "published": stamp,
+                "category": cat,
+            })
+        log(source, "RSS read complete")
+    for c in CATEGORY_ORDER:
+        pools[c].sort(key=lambda x: x["published"], reverse=True)
+
+    # Round-robin sources within each category to avoid one publisher dominating.
+    chosen = []
+    for cat in CATEGORY_ORDER:
+        group = pools[cat]
+        while group and len(chosen) < MAX_STORIES:
+            for src in ("अनलाइनखबर", "सेतोपाटी"):
+                found = next((x for x in group if x["source"] == src), None)
+                if found and len(chosen) < MAX_STORIES:
+                    chosen.append(found)
+                    group.remove(found)
+        if len(chosen) >= MAX_STORIES:
+            break
+    log("Selected news:", len(chosen), "within last", LOOKBACK_HOURS, "hours")
+    return chosen
 
 def shorten(title):
-    """chhoto headline: ANTHROPIC_API_KEY bhaye AI le, natra niyam anusar"""
-    key = os.environ.get("ANTHROPIC_API_KEY")
-    if key:
-        try:
-            r = requests.post("https://api.anthropic.com/v1/messages", timeout=60,
-                headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
-                json={"model": "claude-haiku-5-5", "max_tokens": 200, "messages": [{"role": "user", "content":
-                      "यो समाचार शीर्षकलाई बढीमा ८ शब्दको सरल, बुझिने नेपाली शीर्षक बनाऊ। "
-                      "नयाँ तथ्य नथप। शीर्षक मात्र लेख: " + title}]})
-            r.raise_for_status()
-            text = "".join(c.get("text", "") for c in r.json()["content"]).strip().splitlines()
-            if text:
-                return text[0]
-        except (requests.RequestException, KeyError) as e:
-            print("Headline error:", e)
-    first = re.split(r"[:|।]", title)[0].strip()
-    if len(first.split()) >= 4:
-        title = first
+    # Shorten only by cutting; do not invent a new headline or add facts.
     words = title.split()
-    return title if len(words) <= 10 else " ".join(words[:10]) + "…"
+    return title if len(words) <= 13 else " ".join(words[:13]) + "…"
 
+async def tts(text, path):
+    import edge_tts
+    await edge_tts.Communicate(text, VOICE, rate=SPEECH_RATE).save(path)
 
-SR = 44100
+def make_voice(items):
+    clips, durations = [], []
+    for i, item in enumerate(items):
+        path = str(WORK / f"voice_{i:02d}.mp3")
+        narration = item["title"] + "।"
+        log("Voice:", item["title"][:70])
+        asyncio.run(tts(narration, path))
+        wav = str(WORK / f"voice_{i:02d}.wav")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, "-ar", "44100", "-ac", "2", wav], check=True)
+        raw_duration = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", wav], text=True).strip())
+        target_duration = max(5.0, raw_duration + 1.2)
+        padded = str(WORK / f"voice_{i:02d}_padded.wav")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", wav, "-af", "apad",
+                        "-t", f"{target_duration:.3f}", "-ar", "44100", "-ac", "2",
+                        "-c:a", "pcm_s16le", padded], check=True)
+        clips.append(padded)
+        durations.append(target_duration)
+    return clips, durations
 
-
-def speak(text, name):
-    """Nepali aawaj (edge-tts, free). Fail bhaye chupchap."""
-    try:
-        import edge_tts
-        asyncio.run(edge_tts.Communicate(text, "ne-NP-HemkalaNeural").save(name))
-        return load_audio(name)
-    except Exception as e:
-        print("Voice error:", e)
-        return np.zeros(0, np.float32)
-
-
-def load_audio(path):
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "f32le", "-ac", "1",
-                          "-ar", str(SR), "-"], capture_output=True, check=True).stdout
-    return np.frombuffer(raw, np.float32)
-
-
-def build_audio(voices, durations, out="mix.wav"):
-    total = int(sum(durations) * SR)
-    if os.path.exists("music.mp3"):
-        mix = np.resize(load_audio("music.mp3"), total) * .12
-    else:  # aafai banaeko news beat: copyright chhaina
-        beat = np.zeros(SR * 2, np.float32)
-        t = np.arange(SR // 4) / SR
-        for i, f in enumerate([110, 110, 165, 110, 147, 110, 165, 196]):
-            beat[i * SR // 4:(i + 1) * SR // 4] = np.sin(2 * np.pi * f * t) * np.exp(-t * 14)
-        mix = np.resize(beat, total) * .12
-    start = 0
-    t = np.arange(int(SR * .5)) / SR
-    noise = np.convolve(np.random.uniform(-1, 1, len(t)), np.ones(12) / 12, "same")
-    whoosh = (noise * np.sin(np.pi * t / .5) ** 2 * .9).astype(np.float32)
-    for voice, dur in zip(voices, durations):
-        for clip, at in ((whoosh, start), (voice, start + int(.6 * SR))):
-            n = min(len(clip), total - at)
-            mix[at:at + n] += clip[:n]
-        start += int(dur * SR)
-    with wave.open(out, "wb") as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
-        w.writeframes((np.clip(mix, -1, 1) * 32767).astype(np.int16).tobytes())
-    return out
-
-
-def background(cat, color, title):
-    bw, bh = int(W * 1.12), int(H * 1.12)
-    photo = pick_photo(cat, title)
-    if photo:
-        im = Image.open(photo).convert("RGB")
-        s = max(bw / im.width, bh / im.height)
-        im = im.resize((int(im.width * s) + 1, int(im.height * s) + 1))
-        x, y = (im.width - bw) // 2, (im.height - bh) // 2
-        return im.crop((x, y, x + bw, y + bh))
-    g = Image.linear_gradient("L").resize((bw, bh))
-    im = Image.composite(Image.new("RGB", (bw, bh), (12, 16, 32)),
-                         Image.new("RGB", (bw, bh), color), g)
-    d = ImageDraw.Draw(im, "RGBA")
-    for _ in range(14):
-        x, y, r = random.randrange(bw), random.randrange(bh), random.randrange(40, 180)
-        d.ellipse((x - r, y - r, x + r, y + r), outline=(255, 255, 255, 40), width=4)
-    d.text((bw / 2, bh * .4), cat, font=font(110), fill=(255, 255, 255, 230), anchor="mm")
-    return im
-
-
-def ease(t):
-    t = max(0.0, min(1.0, t))
-    return 1 - (1 - t) ** 3
-
-
-def wipe(im, t, dur):
-    """rangin transition: suru ra antya ma"""
-    d = ImageDraw.Draw(im)
-    colors = [(110, 0, 240), (80, 140, 240), (150, 255, 210)]
-    for i, c in enumerate(colors):
-        if t < .45:
-            x = int(ease(t / .45 - i * .1) * W)
-            d.rectangle((x, i * H // 3, W, (i + 1) * H // 3), fill=c)
-        elif t > dur - .3:
-            x = int(ease((t - dur + .3) / .3 + i * .1) * W)
-            d.rectangle((0, i * H // 3, x, (i + 1) * H // 3), fill=c)
-
-
-def news_frame(bg, item, num, t, dur):
-    z = 1 - .09 * (t / dur)  # slow zoom
-    cw, ch = bg.width * z, bg.height * z
-    x, y = (bg.width - cw) / 2, (bg.height - ch) / 2
-    im = bg.resize((W, H), Image.BILINEAR, box=(x, y, x + cw, y + ch))
-    d = ImageDraw.Draw(im)
-    size = 34
-    while size > 22 and d.textlength(item["short"], font=font(size)) > W - 320:
+def fit_text(draw, text, max_width, start=34, minimum=22):
+    size = start
+    while size >= minimum:
+        f = font(size)
+        if draw.textlength(text, font=f) <= max_width:
+            return f, text
         size -= 2
-    title = item["short"]
-    while d.textlength(title, font=font(size)) > W - 320:
-        title = title.rsplit(" ", 1)[0].rstrip("…") + "…"
-    bar = int(d.textlength(title, font=font(size))) + 150
-    left = (W - bar) // 2 + int((1 - ease((t - .4) / .6)) * -W)
-    d.rectangle((left, 636, left + bar, 696), fill=(200, 16, 46))
-    d.rectangle((left, 636, left + 105, 696), fill="white")
-    for i, c in enumerate([(245, 190, 0), (235, 110, 0), (200, 16, 46)]):
-        a = left + 12 + i * 27
-        d.polygon([(a, 648), (a + 14, 648), (a + 30, 666), (a + 14, 684), (a, 684), (a + 16, 666)], fill=c)
-    d.text((left + 105 + (bar - 105) / 2, 666), title, font=font(size), fill="white", anchor="mm")
-    d.text((W - 20, 25), f"स्रोत: {item['source']}", font=font(18), fill="white",
-           anchor="rm", stroke_width=2, stroke_fill="black")
-    wipe(im, t, dur)
-    return im
+    f = font(minimum)
+    while text and draw.textlength(text + "…", font=f) > max_width:
+        text = text[:-1]
+    return f, text + "…"
 
+def make_frame(item, image, t, duration):
+    # Full-screen image with slow zoom (same visual grammar as reference).
+    zoom = 1.0 + 0.045 * min(1.0, t / max(duration, 0.1))
+    zw, zh = int(W * zoom), int(H * zoom)
+    bg = image.resize((zw, zh), Image.Resampling.LANCZOS)
+    x, y = (zw - W)//2, (zh - H)//2
+    bg = bg.crop((x, y, x+W, y+H)).convert("RGBA")
+    d = ImageDraw.Draw(bg, "RGBA")
 
-def title_frame(line1, line2, t, dur):
-    im = Image.new("RGB", (W, H), (12, 16, 32))
-    d = ImageDraw.Draw(im)
-    for i in range(12):
-        x = (i * 160 + t * 120) % (W + 500) - 400
-        d.polygon([(x, H), (x + 60, H), (x + 360, 0), (x + 300, 0)], fill=(24, 30, 60))
-    w = int(ease(t / .8) * 500)
-    d.rectangle((W // 2 - w, 300, W // 2 + w, 430), fill=(200, 16, 46))
-    if t > .5:
-        d.text((W / 2, 365), line1, font=font(68), fill="white", anchor="mm")
-    d.text((W / 2, 495 + (1 - ease(t - .8)) * 300), line2, font=font(36),
-           fill=(255, 205, 60), anchor="mm")
-    wipe(im, t, dur)
-    return im
+    # subtle source credit at upper-right
+    credit = "स्रोत: " + item["source"]
+    d.rounded_rectangle((W-255, 18, W-18, 55), radius=5, fill=(0,0,0,145))
+    d.text((W-30, 25), credit, font=font(18), fill="white", anchor="ra")
 
+    # Reference lower-third red strip and yellow/white chevrons
+    y0, bh = 626, 72
+    d.rectangle((0, y0-3, W, H), fill=(0,0,0,45))
+    d.rectangle((54, y0, 158, y0+bh), fill=(255,255,255,255))
+    for i, color in enumerate([(255,190,0,255),(255,120,0,255),(205,20,35,255)]):
+        xx = 68 + i*25
+        d.polygon([(xx,y0+16),(xx+15,y0+16),(xx+34,y0+36),(xx+15,y0+56),(xx,y0+56),(xx+18,y0+36)], fill=color)
+    d.rectangle((158, y0, W-55, y0+bh), fill=(190,14,28,248))
+    d.rectangle((158, y0, W-55, y0+5), fill=(130,5,15,255))
+    headline = item["short"]
+    f, text = fit_text(d, headline, W-158-55-42, 34, 23)
+    d.text(((158+W-55)//2, y0+bh//2+1), text, font=f, fill="white", anchor="mm",
+           stroke_width=1, stroke_fill=(75,0,0,255))
+    return bg.convert("RGB")
 
-def make_video(items, when, out="news.mp4"):
-    label = "बिहानी" if when.hour < 12 else "साँझको"
-    for item in items:
-        item["short"] = shorten(item["title"])
-    voices = [speak(f"{label} मुख्य खबर", "v0.mp3")]
-    voices += [speak(x["short"].rstrip("…"), f"v{i}.mp3") for i, x in enumerate(items, 1)]
-    voices.append(np.zeros(0, np.float32))
-    durations = [max(low, int((len(v) / SR + 1.3) * FPS + 1) / FPS)
-                 for v, low in zip(voices, [4] + [6] * len(items) + [4])]
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-i", build_audio(voices, durations),
-           "-shortest", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-ar", "44100", out]
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+def transition_frame(old, new, p):
+    # Diagonal navy/red wipe similar to the uploaded reference video.
+    p = max(0.0, min(1.0, p))
+    out = old.copy()
+    cut = int(W * p)
+    if cut > 0:
+        out.paste(new.crop((0,0,cut,H)), (0,0))
+    overlay = Image.new("RGBA", (W,H), (0,0,0,0))
+    d = ImageDraw.Draw(overlay)
+    x = cut
+    d.polygon([(x-100,0),(x+70,0),(x-70,H),(x-240,H)], fill=(12,22,75,255))
+    d.polygon([(x-120,0),(x-108,0),(x-278,H),(x-290,H)], fill=(205,16,30,255))
+    return Image.alpha_composite(out.convert("RGBA"), overlay).convert("RGB")
 
-    def scene(dur, draw):
-        for n in range(round(dur * FPS)):
-            p.stdin.write(draw(n / FPS, dur).tobytes())
+def build_video(items, out="news.mp4"):
+    clips, durations = make_voice(items)
+    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-f", "concat", "-safe", "0",
+           "-i", str(WORK / "audio_list.txt"), "-c:v", "libx264", "-preset", "veryfast",
+           "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+           "-shortest", "-movflags", "+faststart", out]
+    with open(WORK / "audio_list.txt", "w") as f:
+        for c in clips:
+            f.write(f"file '{Path(c).resolve()}'\n")
+    # Join narration first; then mix the existing news background music if present.
+    voice_join = str(WORK / "voice_join.mp3")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i",
+                    str(WORK / "audio_list.txt"), "-c:a", "libmp3lame", "-q:a", "3", voice_join], check=True)
+    cmd[cmd.index(str(WORK / "audio_list.txt"))] = voice_join
 
-    scene(durations[0], lambda t, d: title_frame(f"{label} मुख्य खबर", f"{PAGE_NAME}  |  {when:%Y-%m-%d}", t, d))
-    for i, item in enumerate(items, 1):
-        bg = background(item["cat"], CATS[item["cat"]][1], item["title"])
-        scene(durations[i], lambda t, d: news_frame(bg, item, i, t, d))
-    scene(durations[-1], lambda t, d: title_frame("धन्यवाद", "थप खबरका लागि Like, Follow र Share गर्नुहोस्", t, d))
-    p.stdin.close()
-    if p.wait():
-        sys.exit("ffmpeg fail bhayo")
+    music = next((p for p in ["for news .mp3", "News background.mp3", "whoosh.mp3"] if os.path.exists(p)), None)
+    if music:
+        # Mix music quietly under narration, looped for full length.
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+               "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-i", voice_join,
+               "-stream_loop", "-1", "-i", music,
+               "-filter_complex", "[1:a]volume=1.0[v];[2:a]volume=0.10,lowpass=f=8000[m];[v][m]amix=inputs=2:duration=first:normalize=0[a]",
+               "-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
+               "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+               "-shortest", "-movflags", "+faststart", out]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    try:
+        previous = None
+        for i, item in enumerate(items):
+            image = Image.open(item["photo"]).convert("RGB")
+            dur = durations[i]
+            frames = max(1, int(dur * FPS))
+            first = make_frame(item, image, 0, dur)
+            if previous is not None:
+                for k in range(10):
+                    tr = transition_frame(previous, first, (k+1)/10)
+                    proc.stdin.write(tr.tobytes())
+            for n in range(frames):
+                frame = make_frame(item, image, n/FPS, dur)
+                proc.stdin.write(frame.tobytes())
+                if n == frames-1:
+                    previous = frame
+        proc.stdin.close()
+        if proc.wait() != 0:
+            raise RuntimeError("FFmpeg video render failed")
+    except Exception:
+        try: proc.stdin.close()
+        except Exception: pass
+        proc.kill()
+        raise
     return out
-
 
 def next_slot():
     now = datetime.now(NPT)
     slots = [(now + timedelta(days=d)).replace(hour=h, minute=0, second=0, microsecond=0)
-             for d in (0, 1) for h in (7, 19)]
+             for d in (0,1) for h in (7,19)]
     return next(s for s in slots if s > now + timedelta(minutes=15))
 
-
-def post(path, items, when):
+def upload_facebook(path, items, when):
     page, token = os.environ["FB_PAGE_ID"], os.environ["FB_PAGE_TOKEN"]
-    lines = [f"{i}. {x['title']} ({x['source']})\n{x['link']}" for i, x in enumerate(items, 1)]
-    data = {"access_token": token, "description": "आजका मुख्य खबर\n\n" + "\n".join(lines),
+    lines = [f"{i}. {x['title']} ({x['source']})\n{x['link']}" for i,x in enumerate(items,1)]
+    description = "आजका मुख्य समाचार\n\n" + "\n\n".join(lines) + "\n\nसमाचार स्रोत: Onlinekhabar र Setopati"
+    data = {"access_token": token, "description": description,
             "published": "false", "scheduled_publish_time": int(when.timestamp())}
     with open(path, "rb") as f:
-        r = requests.post(f"https://graph-video.facebook.com/{page}/videos",
-                          data=data, files={"source": f}, timeout=600)
-    print(r.status_code, r.text)
+        r = requests.post(f"https://graph-video.facebook.com/v21.0/{page}/videos",
+                          data=data, files={"source": f}, timeout=1800)
+    log("Facebook response:", r.status_code, r.text[:800])
     r.raise_for_status()
+    log("Facebook video scheduled:", r.json().get("id"))
 
+def main():
+    if not features.check("raqm"):
+        raise RuntimeError("libraqm missing; install libraqm0 and libfribidi0.")
+    when = next_slot()
+    items = fetch_news()
+    if len(items) < 3:
+        raise SystemExit(f"१० घण्टाभित्र फोटोसहित कम्तीमा ३ समाचार भेटिएनन् ({len(items)} भेटिए)। Upload रोकियो।")
+    for x in items:
+        x["short"] = shorten(x["title"])
+    video = build_video(items)
+    log("Video ready:", video, "| stories:", len(items))
+    if "--post" in sys.argv:
+        upload_facebook(video, items, when)
 
 if __name__ == "__main__":
-    if not features.check("raqm"):
-        sys.exit("libraqm chaina: Nepali akshar bigrinchha (GitHub Actions ma chalaunus)")
-    when = next_slot()
-    items = fetch()
-    if len(items) < 3:
-        sys.exit("Khabar pugena, post gariena")
-    video = make_video(items, when)
-    print(len(items), "khabar ->", video)
-    if "--post" in sys.argv:
-        post(video, items, when)
+    main()
