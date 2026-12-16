@@ -3,5 +3,3 @@ feedparser
 beautifulsoup4
 lxml
 Pillow
-edge-tts
-gTTS
