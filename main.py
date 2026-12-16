@@ -262,9 +262,58 @@ EXIT_T = 0.35            # lower third band hune samay
 CHEV_FRAMES = 27         # chevron animation ko ek chakra (0.9s)
 
 # transition.mp4 = green-screen chevron transition (repo ko root ma rakhnus)
-TR_FILE = ROOT / "transition.mp4"
-TR_CUT = 0.6             # transition suru bhayeko 0.6s ma screen pura dhakinchha (yehi bela clip badalinchha)
-TR_KEY = "0x00D903"      # transition ko green rang
+def _find_transition():
+    for pat in ("transition*.mp4", "*.mp4"):  # naam jun sukai bhaye pani repo ko mp4 le kaam garchha
+        for f in sorted(ROOT.glob(pat)):
+            if f.name != "news_video.mp4":
+                return f
+    return ROOT / "transition.mp4"
+
+
+TR_FILE = _find_transition()
+# tapaiko transition.mp4 bhaye tyo; nabhaye code le banaeko news-style chevron transition
+USE_FILE = TR_FILE.exists() and os.getenv("BUILTIN_TRANSITION") != "1"
+TR_CUT = 0.6 if USE_FILE else 0.56  # yo bela screen pura dhakinchha (yehi bela clip badalinchha)
+TR_KEY = "0x00D903"      # transition file ko green rang
+BT_DIR = WORK / "builtin_tr"
+BT_FRAMES = 36           # 1.2 second
+
+
+def _eio(p):
+    p = min(1.0, max(0.0, p))
+    return 4 * p ** 3 if p < 0.5 else 1 - (-2 * p + 2) ** 3 / 2
+
+
+def make_builtin_transition():
+    """3 layer chevron wipe (kalo -> seto -> rato) - news channel style. RGBA PNG sequence."""
+    shutil.rmtree(BT_DIR, ignore_errors=True)
+    BT_DIR.mkdir(parents=True)
+    S2 = 2  # smooth kinara ko lagi 2x ma banayera sano garne
+    w, h = W * S2, H * S2
+    hk = h // 2  # 45 degree chevron
+    colors = [(12, 12, 14), (255, 255, 255), (200, 16, 46)]  # agadi dekhi: kalo, seto, rato
+    enter_d, enter_delay, hold_end, peel_d, peel_delay = 0.38, 0.06, 0.62, 0.38, 0.06
+    x_start, x_end = -hk - 20, w // S2 + 20
+
+    def poly(xf, xb):
+        xf, xb = xf * S2, xb * S2
+        pts = [(xf, 0), (xf + hk, h // 2), (xf, h), (xb, h), (xb + hk, h // 2), (xb, 0)]
+        return pts
+
+    for k in range(BT_FRAMES):
+        t = k / FPS
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        for i, col in enumerate(colors):
+            xf = x_start + (x_end - x_start) * _eio((t - i * enter_delay) / enter_d)
+            # rato (sabai mathi) pahile udchha, tespachhi seto, ani kalo
+            j = len(colors) - 1 - i
+            xb = x_start + (x_end - x_start) * _eio((t - hold_end - j * peel_delay) / peel_d)
+            xb = max(xb, x_start - 2000) if t >= hold_end else x_start - 2000
+            if xb >= xf:
+                continue
+            d.polygon(poly(xf, xb), fill=col + (255,))
+        img.resize((W, H), Image.LANCZOS).save(BT_DIR / f"t{k:03d}.png", compress_level=1)
 
 
 def make_base(out):
@@ -531,15 +580,24 @@ def build_video(items):
         cmd += ["-i", str(c)]
     cmd += ["-i", str(WHOOSH)]
     nxt = n + 1
-    has_tr = TR_FILE.exists()
-    if not has_tr:
-        log("WARNING: transition.mp4 repo ma chhaina - transition bina (seedha cut) banaucha")
-    tr_idx = []
-    if has_tr:
-        for _ in range(n - 1):
-            cmd += ["-i", str(TR_FILE)]
-            tr_idx.append(nxt)
-            nxt += 1
+    has_tr = True  # transition hamesha hunchha (file ya built-in)
+    if USE_FILE:
+        log(f"[transition] file prayog: {TR_FILE.name}")
+        tr_src = ["-i", str(TR_FILE)]
+        tr_prep = f"colorkey=color={TR_KEY}:similarity=0.28:blend=0.06,format=yuva420p"
+    else:
+        log("[transition] transition.mp4 chhaina - built-in chevron transition prayog")
+        make_builtin_transition()
+        tr_src = ["-framerate", str(FPS), "-i", str(BT_DIR / "t%03d.png")]
+        tr_prep = "format=rgba"
+    tr_idx, intro_idx = [], None
+    cmd += ["-ss", f"{TR_CUT}"] + tr_src  # suru ko transition: pura dhakiyeko bela dekhi
+    intro_idx = nxt
+    nxt += 1
+    for _ in range(n - 1):
+        cmd += tr_src
+        tr_idx.append(nxt)
+        nxt += 1
     has_music = MUSIC.exists()
     if has_music:
         cmd += ["-stream_loop", "-1", "-i", str(MUSIC)]
@@ -553,18 +611,21 @@ def build_video(items):
     total = sum(durs)
 
     vprev = "vc"
+    if has_tr:  # pahilo news ma pani transition: chevron haru khulera news dekhinchha
+        fc.append(f"[{intro_idx}:v]{tr_prep},setpts=PTS-STARTPTS[tin]")
+        fc.append(f"[{vprev}][tin]overlay=eof_action=pass:format=auto[vin]")
+        vprev = "vin"
     for j, cut in enumerate(cuts):
-        if not has_tr:
-            break
         st = cut - TR_CUT
-        fc.append(f"[{tr_idx[j]}:v]colorkey=color={TR_KEY}:similarity=0.28:blend=0.06,"
-                  f"format=yuva420p,setpts=PTS-STARTPTS+{st:.3f}/TB[t{j}]")
+        fc.append(f"[{tr_idx[j]}:v]{tr_prep},setpts=PTS-STARTPTS+{st:.3f}/TB[t{j}]")
         fc.append(f"[{vprev}][t{j}]overlay=eof_action=pass:format=auto[vo{j}]")
         vprev = f"vo{j}"
     fc.append(f"[{vprev}]format=yuv420p[vout]")
 
-    fc.append(f"[{n}:a]asplit={n - 1}" + "".join(f"[w{k}]" for k in range(n - 1)))
+    fc.append(f"[{n}:a]asplit={n}" + "".join(f"[w{k}]" for k in range(n)))
     mix_in = ["[ac]"]
+    fc.append(f"[w{n - 1}]atrim={TR_CUT}:1.4,asetpts=PTS-STARTPTS,volume=0.5[wi]")  # suru ko whoosh
+    mix_in.append("[wi]")
     for j, cut in enumerate(cuts):
         ms = int(max(0, cut - TR_CUT) * 1000)
         fc.append(f"[w{j}]atrim=0:1.4,volume=0.5,adelay={ms}|{ms}[ww{j}]")
