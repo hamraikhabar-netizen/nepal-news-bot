@@ -4,7 +4,7 @@ Nepal News Bot
 OnlineKhabar + Setopati bata news tanne -> Gemini le chhanne/lekhne -> photo + voice
 -> 16:9 video -> Facebook Page ma publish.
 """
-import asyncio
+import base64
 import datetime as dt
 import glob
 import io
@@ -53,7 +53,12 @@ FB_PAGE_ID = os.environ["FB_PAGE_ID"]
 FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"]
 DRY_RUN = os.getenv("DRY_RUN") == "1"  # 1 bhane Facebook ma post nagari video matra banaucha
 
-TTS_VOICE = os.getenv("TTS_VOICE", "ne-NP-HemkalaNeural")  # ya ne-NP-SagarNeural
+# Gemini TTS (Nepali support chha). Sagar/Hemkala prayog hudaina.
+TTS_MODELS = [m for m in [os.getenv("TTS_MODEL"), "gemini-3.8-flash-tts",
+                          "gemini-3.8-flash-lite-tts"] if m]
+TTS_VOICE = os.getenv("TTS_VOICE", "Kore")  # Kore/Orus/Alnilam = firm, Charon = informative
+TTS_STYLE = os.getenv("TTS_STYLE", "professional Nepali television news anchor, clear, steady, "
+                                   "authoritative and neutral, at a natural broadcast pace")
 W, H, FPS = 1280, 720, 30
 NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
 
@@ -174,7 +179,7 @@ For EVERY item return an object with:
   "international" (world news), "sports", or "other"
 - importance: integer 1-10 (10 = most important for Nepali viewers). If two items report the SAME event, give the weaker one importance 0.
 - headline: Nepali, MAX 6 words (under 38 characters), very short, simple and instantly understandable TV lower-third headline. Say clearly WHO/WHAT happened (e.g. "प्रधानमन्त्री ओलीले गरे ... घोषणा"), no vague wording, no quotes, no trailing full stop
-- narration: Nepali, 2 short sentences (25-35 words) for a news anchor to read aloud. Use ONLY facts in the item. Do not invent anything.
+- narration: pure formal Nepali (शुद्ध नेपाली) in Devanagari, exactly as a TV news anchor reads it: 2 short sentences (25-35 words). Avoid English/Hindi words, abbreviations and digits (write numbers in Nepali words). Use ONLY facts in the item. Do not invent anything.
 Return a JSON array only.
 
 NEWS:
@@ -251,12 +256,15 @@ BAR_H, CH_W = 72, 76     # lower third ko height / chevron box ko width
 REG_Y, REG_H = 575, 135  # lower third ko region (y=575 dekhi 135px)
 BAR_Y = 28               # region bhitra bar ko y  (bar ~ y 603-675)
 LINE_H = 5               # bar tala ko pahelo rekha
-ANIM_START = 0.5         # transition sakiyepachhi lower third aaune samay
-EXIT_T = 0.45            # lower third band hune samay
-TRANS_T = 0.7            # transition ko lambai (second)
-# Sabai transition BAYA (left) bata aauchha
-TRANS = ["slideright", "smoothright", "wiperight", "slideright", "circleopen",
-         "smoothright", "wiperight", "fade", "slideright"]
+VSTART = 0.8             # clip bhitra voice suru hune samay
+ANIM_START = 0.7         # lower third aaune samay (transition ko tail sakiyepachhi)
+EXIT_T = 0.35            # lower third band hune samay
+CHEV_FRAMES = 27         # chevron animation ko ek chakra (0.9s)
+
+# transition.mp4 = green-screen chevron transition (repo ko root ma rakhnus)
+TR_FILE = ROOT / "transition.mp4"
+TR_CUT = 0.6             # transition suru bhayeko 0.6s ma screen pura dhakinchha (yehi bela clip badalinchha)
+TR_KEY = "0x00D903"      # transition ko green rang
 
 
 def make_base(out):
@@ -274,7 +282,7 @@ def make_base(out):
 
 
 def build_bar(headline):
-    """Text ko lambai anusar bar ko width auto-fit hunchha."""
+    """Text ko lambai anusar bar ko width auto-fit hunchha (chevron alag draw hunchha)."""
     tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
     max_tw = W - 2 * 70 - CH_W - 24 - 34
     size = 44
@@ -292,9 +300,6 @@ def build_bar(headline):
     d = ImageDraw.Draw(bar)
     d.rectangle([CH_W, 0, bw, BAR_H], fill=(200, 16, 46, 255))
     d.rectangle([0, 0, CH_W, BAR_H], fill=(255, 255, 255, 255))
-    for k, col in enumerate([(255, 193, 7), (255, 143, 0), (200, 16, 46)]):
-        x = 13 + k * 18
-        d.line([(x, 21), (x + 15, BAR_H // 2), (x, BAR_H - 21)], fill=col, width=8, joint="curve")
     txt = Image.new("RGBA", (bw, BAR_H), (0, 0, 0, 0))
     ImageDraw.Draw(txt).text((CH_W + 26, BAR_H // 2), headline, font=font,
                              fill=(255, 255, 255, 255), anchor="lm")
@@ -306,17 +311,42 @@ def _ease(x):
     return 1 - (1 - x) ** 3
 
 
-def bar_frame(bar, txt, t, out=0.0, gloss=None):
-    """Bar BICH ma rahanchha. t = aaune animation (second), out = 0..1 jaane animation."""
+def _mix(c1, c2, u):
+    return tuple(int(c1[i] + (c2[i] - c1[i]) * u) for i in range(3))
+
+
+def chevron_layer(alpha_k, cph):
+    """3 ota triangle (chevron) daya tira daudine animation. cph = 0..1 chakra ko position."""
+    lay = Image.new("RGBA", (CH_W, BAR_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+    sp = 24
+    for i in range(-1, 5):
+        x = -8 + i * sp + cph * sp
+        cx = x + 8
+        edge = min(cx / 12.0, (CH_W - cx) / 12.0, 1.0)  # kinara ma haraudai/aaudai
+        if edge <= 0:
+            continue
+        col = _mix((255, 193, 7), (200, 16, 46), min(1, max(0, cx / CH_W)))  # peloo -> rato
+        a = int(255 * edge * alpha_k)
+        d.line([(x, 21), (x + 15, BAR_H // 2), (x, BAR_H - 21)], fill=col + (a,), width=8, joint="curve")
+    return lay
+
+
+def bar_frame(bar, txt, t, out=0.0, gloss=None, cph=0.0):
+    """Bar BICH ma rahanchha. t = aaune animation (sec), out = 0..1 jaane animation."""
     bw = bar.width
     bx = (W - bw) // 2
+    full = bar.copy()
+    ck = _ease((t - 0.3) / 0.3) * (1 - min(1, out * 2))
+    if ck > 0:
+        full.alpha_composite(chevron_layer(ck, cph), (0, 0))
     reg = Image.new("RGBA", (W, REG_H), (0, 0, 0, 0))
-    k = _ease(t / 0.5) * (1 - _ease(out))          # bar bichbata duita tarf phailinchha / simtinchha
+    k = _ease(t / 0.5) * (1 - _ease(out))           # bar bichbata duita tarf phailinchha / simtinchha
     w = int(bw * k)
     if w > 0:
         off = (bw - w) // 2
-        reg.alpha_composite(bar.crop((off, 0, off + w, BAR_H)), (bx + off, BAR_Y))
-    kl = _ease((t - 0.25) / 0.5) * (1 - _ease(out))  # tala ko pahelo rekha, bar pachhi phailinchha
+        reg.alpha_composite(full.crop((off, 0, off + w, BAR_H)), (bx + off, BAR_Y))
+    kl = _ease((t - 0.25) / 0.5) * (1 - _ease(out))  # tala ko pahelo rekha
     wl = int(bw * kl)
     if wl > 0:
         ImageDraw.Draw(reg).rectangle(
@@ -329,7 +359,7 @@ def bar_frame(bar, txt, t, out=0.0, gloss=None):
         layer = Image.new("RGBA", bar.size, (0, 0, 0, 0))
         layer.paste(tl, (0, int((1 - _ease((t - 0.35) / 0.4)) * 18)), tl)
         reg.alpha_composite(layer, (bx, BAR_Y))
-    if gloss is not None:  # bar mathi chamak (sheen) guzarne
+    if gloss is not None:  # bar mathi chamak (sheen)
         x = int(-70 + (bw + 140) * gloss)
         m = Image.new("L", bar.size, 0)
         ImageDraw.Draw(m).polygon([(x, 0), (x + 46, 0), (x + 20, BAR_H), (x - 26, BAR_H)], fill=85)
@@ -340,84 +370,128 @@ def bar_frame(bar, txt, t, out=0.0, gloss=None):
     return reg
 
 
-def write_bar_sequence(headline, dur, outdir):
+def write_bar_sequence(headline, dur, outdir, exit_start):
     shutil.rmtree(outdir, ignore_errors=True)
     outdir.mkdir(parents=True)
     bar, txt = build_bar(headline)
     cache = {}
-    exit_start = dur - TRANS_T - 0.55  # voice sakiyepachhi bar band hunchha
 
     def get(key, fn):
         if key not in cache:
             p = outdir / f"u_{key}.png"
-            fn().save(p)
+            fn().save(p, compress_level=1)
             cache[key] = p
         return cache[key]
 
     for k in range(int(dur * FPS) + 2):
         ta = k / FPS
         t = ta - ANIM_START
+        ph = k % CHEV_FRAMES
+        cph = ph / CHEV_FRAMES
         if t < 0:
             src = get("blank", lambda: Image.new("RGBA", (W, REG_H), (0, 0, 0, 0)))
         elif ta >= exit_start:
-            o = (ta - exit_start) / EXIT_T
-            src = get(f"o{k}", lambda o=o: bar_frame(bar, txt, 9, out=min(1, o)))
+            o = min(1, (ta - exit_start) / EXIT_T)
+            src = get(f"o{k}", lambda o=o, cph=cph: bar_frame(bar, txt, 9, out=o, cph=cph))
         elif t < 0.9:
-            src = get(f"i{k}", lambda t=t: bar_frame(bar, txt, t))
+            src = get(f"i{k}", lambda t=t, cph=cph: bar_frame(bar, txt, t, cph=cph))
         else:
-            ph = (t - 0.9 - 1.2) % 2.8  # har 2.8s ma ek patak chamak
-            if 0 <= ph < 0.5:
-                src = get(f"g{int(ph * FPS)}", lambda ph=ph: bar_frame(bar, txt, 9, gloss=ph / 0.5))
+            g = (t - 0.9 - 1.2) % 2.8  # har 2.8s ma ek patak chamak
+            if 0 <= g < 0.5:
+                gi = int(g * FPS)
+                src = get(f"g{gi}_{ph}", lambda g=g, cph=cph: bar_frame(bar, txt, 9, gloss=g / 0.5, cph=cph))
             else:
-                src = get("s", lambda: bar_frame(bar, txt, 9))
+                src = get(f"s{ph}", lambda cph=cph: bar_frame(bar, txt, 9, cph=cph))
         shutil.copyfile(src, outdir / f"f{k:04d}.png")
 
 
-# ----------------------------------------------------------------- AUDIO
-async def _edge(text, out):
-    import edge_tts
-    await edge_tts.Communicate(text, TTS_VOICE, rate="+3%").save(out)
-
-
-def tts(text, out):
-    try:
-        asyncio.run(_edge(text, out))
-        if os.path.getsize(out) < 2000:
-            raise RuntimeError("empty audio")
-    except Exception as ex:
-        log(f"[tts] edge-tts fail ({ex}), gTTS use garchhu")
-        from gtts import gTTS
-        gTTS(text, lang="ne").save(out)
-
-
+# ----------------------------------------------------------------- AUDIO (Gemini TTS)
 def duration(path):
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
     return float(r.stdout.strip())
 
 
+def _clean_for_tts(text):
+    text = re.sub(r"<[^>]*>", " ", text)  # TTS le tag lai bolna sakchha, hataune
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def tts(text, out):
+    """Gemini TTS bata Nepali voiceover. Fail bhaye Exception (arko voice use garne chhaina)."""
+    text = _clean_for_tts(text)
+    last = None
+    for model in TTS_MODELS:
+        body = {
+            "model": model,
+            "input": [{"type": "user_input", "content": [{
+                "type": "text", "text": text,
+                "annotations": [{"type": "speech_metadata", "style": TTS_STYLE}]}]}],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": TTS_VOICE}]},
+        }
+        for attempt in range(5):
+            try:
+                r = requests.post("https://generativelanguage.googleapis.com/v1beta/interactions",
+                                  headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=240)
+                if r.status_code == 404:
+                    last = f"{model}: 404"
+                    break
+                if r.status_code in (429, 500, 502, 503, 504):
+                    last = f"{model}: {r.status_code}"
+                    time.sleep(12 * (attempt + 1))
+                    continue
+                r.raise_for_status()
+                audio = None
+                for st in r.json().get("steps", []):
+                    for c in st.get("content", []) or []:
+                        if c.get("type") == "audio" and c.get("data"):
+                            audio = c
+                if not audio:
+                    raise RuntimeError("response ma audio chhaina")
+                raw = base64.b64decode(audio["data"])
+                if raw[:4] == b"RIFF":
+                    Path(out).write_bytes(raw)
+                else:  # headerless PCM (24kHz mono 16-bit) bhaye wav banaune
+                    pcm = Path(out).with_suffix(".pcm")
+                    pcm.write_bytes(raw)
+                    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "s16le", "-ar", "24000",
+                                    "-ac", "1", "-i", str(pcm), str(out)], check=True)
+                if duration(out) < 1.0:
+                    raise RuntimeError("audio dherai chhoto")
+                log(f"[tts] {model} / {TTS_VOICE} ok")
+                time.sleep(1.5)
+                return
+            except Exception as ex:
+                last = f"{model}: {ex}"
+                log(f"[tts] {last}")
+                time.sleep(5)
+    raise RuntimeError(f"Gemini TTS failed: {last}")
+
+
 # ----------------------------------------------------------------- VIDEO
-def render_clip(idx, item):
-    bg, base, voice, clip = (WORK / f"bg{idx}.jpg", WORK / f"base{idx}.png",
-                             WORK / f"vo{idx}.mp3", WORK / f"clip{idx}.mp4")
+def render_clip(idx, item, voice, vdur, last):
+    bg, base, clip = WORK / f"bg{idx}.jpg", WORK / f"base{idx}.png", WORK / f"clip{idx}.mp4"
     seq = WORK / f"seq{idx}"
     compose_bg(item["image"], bg)
     make_base(base)
-    tts(item["narration"], voice)
-    # voice transition sakiyepachhi (0.7s) suru hunchha; tala TRANS_T = aarko transition ko lagi
-    dur = max(duration(voice) + 0.7 + 0.5 + TRANS_T, 6.5)
-    write_bar_sequence(item["headline"], dur, seq)
+    vend = VSTART + vdur
+    # clip ko antim: voice sakiye -> bar band -> transition suru -> TR_CUT ma clip badalinchha
+    dur = vend + 1.0 if last else vend + 0.25 + TR_CUT
+    write_bar_sequence(item["headline"], dur, seq, exit_start=vend)
     nfr = int(dur * FPS)
     if idx % 2 == 0:   # zoom IN, photo baya bata daya tira slide
         zexpr = "min(1+0.00045*on,1.16)"
     else:              # zoom OUT, photo baya bata daya tira slide
         zexpr = "max(1.16-0.00045*on,1.0)"
+    ms = int(VSTART * 1000)
     fc = (
         f"[0:v]zoompan=z='{zexpr}':x='(iw-iw/zoom)*min(on/{nfr},1)':y='(ih-ih/zoom)/2'"
         f":d=1:s={W}x{H}:fps={FPS}[z];"
         "[z][1:v]overlay=0:0[a1];"
         f"[a1][2:v]overlay=0:{REG_Y},format=yuv420p[v];"
-        f"[3:a]adelay=700|700,apad=whole_dur={dur:.2f},aresample=44100,atrim=0:{dur:.2f}[a]"
+        "[3:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,"
+        f"adelay={ms}|{ms},apad=whole_dur={dur:.2f},atrim=0:{dur:.2f}[a]"
     )
     subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error",
@@ -433,54 +507,81 @@ def render_clip(idx, item):
 
 
 def build_video(items):
-    rendered = [render_clip(i, it) for i, it in enumerate(items)]
+    # 1) voice sabai news ko; voice banna nasakeko news chhodiyo
+    ready = []
+    for it in items:
+        voice = WORK / f"vo{len(ready)}.wav"
+        try:
+            tts(it["narration"], voice)
+            ready.append((it, voice, duration(voice)))
+        except Exception as ex:
+            log(f"[video] voice banena, news chhodiyo: {it['headline']} ({ex})")
+    if len(ready) < MIN_NEWS:
+        raise RuntimeError(f"Voice bhako news {len(ready)} matra - video banena")
+
+    # 2) har news ko clip
+    rendered = [render_clip(i, it, v, vd, i == len(ready) - 1) for i, (it, v, vd) in enumerate(ready)]
     clips = [c for c, _ in rendered]
     durs = [d for _, d in rendered]
-    n, T = len(clips), TRANS_T
+    n = len(clips)
 
+    # 3) jodne: hard cut + tyo thau ma chevron transition overlay (green key) + whoosh + music
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
     for c in clips:
         cmd += ["-i", str(c)]
-    cmd += ["-i", str(WHOOSH)]                      # index n
+    cmd += ["-i", str(WHOOSH)]
+    nxt = n + 1
+    has_tr = TR_FILE.exists()
+    if not has_tr:
+        log("WARNING: transition.mp4 repo ma chhaina - transition bina (seedha cut) banaucha")
+    tr_idx = []
+    if has_tr:
+        for _ in range(n - 1):
+            cmd += ["-i", str(TR_FILE)]
+            tr_idx.append(nxt)
+            nxt += 1
     has_music = MUSIC.exists()
     if has_music:
-        cmd += ["-stream_loop", "-1", "-i", str(MUSIC)]  # index n+1
+        cmd += ["-stream_loop", "-1", "-i", str(MUSIC)]
+        music_idx = nxt
 
-    fc, offs, acc, prev = [], [], durs[0], "0:v"
-    for i in range(1, n):  # video: har clip bich ma xfade transition
-        off = acc - T
-        offs.append(off)
-        fc.append(f"[{prev}][{i}:v]xfade=transition={TRANS[(i - 1) % len(TRANS)]}"
-                  f":duration={T}:offset={off:.3f}[v{i}]")
-        prev = f"v{i}"
-        acc += durs[i] - T
-    vlabel = prev
+    fc = ["".join(f"[{i}:v][{i}:a]" for i in range(n)) + f"concat=n={n}:v=1:a=1[vc][ac]"]
+    cuts, acc = [], 0.0
+    for d in durs[:-1]:
+        acc += d
+        cuts.append(acc)
+    total = sum(durs)
 
-    aprev = "0:a"  # audio: acrossfade
-    for i in range(1, n):
-        fc.append(f"[{aprev}][{i}:a]acrossfade=d={T}[ac{i}]")
-        aprev = f"ac{i}"
+    vprev = "vc"
+    for j, cut in enumerate(cuts):
+        if not has_tr:
+            break
+        st = cut - TR_CUT
+        fc.append(f"[{tr_idx[j]}:v]colorkey=color={TR_KEY}:similarity=0.28:blend=0.06,"
+                  f"format=yuva420p,setpts=PTS-STARTPTS+{st:.3f}/TB[t{j}]")
+        fc.append(f"[{vprev}][t{j}]overlay=eof_action=pass:format=auto[vo{j}]")
+        vprev = f"vo{j}"
+    fc.append(f"[{vprev}]format=yuv420p[vout]")
 
-    # whoosh: har transition ko suruma
     fc.append(f"[{n}:a]asplit={n - 1}" + "".join(f"[w{k}]" for k in range(n - 1)))
-    mix_in = [f"[{aprev}]"]
-    for k in range(n - 1):
-        ms = int(max(0, offs[k] - 0.05) * 1000)
-        fc.append(f"[w{k}]atrim=0:1.4,volume=0.55,adelay={ms}|{ms}[ww{k}]")
-        mix_in.append(f"[ww{k}]")
+    mix_in = ["[ac]"]
+    for j, cut in enumerate(cuts):
+        ms = int(max(0, cut - TR_CUT) * 1000)
+        fc.append(f"[w{j}]atrim=0:1.4,volume=0.5,adelay={ms}|{ms}[ww{j}]")
+        mix_in.append(f"[ww{j}]")
     if has_music:
-        fc.append(f"[{n + 1}:a]volume=0.10[bgm]")
+        fc.append(f"[{music_idx}:a]volume=0.10[bgm]")
         mix_in.append("[bgm]")
     fc.append("".join(mix_in) + f"amix=inputs={len(mix_in)}:duration=first:normalize=0,"
-              f"alimiter=limit=0.95[aout]")
+              "alimiter=limit=0.95[aout]")
 
     final = ROOT / "news_video.mp4"
-    cmd += ["-filter_complex", ";".join(fc), "-map", f"[{vlabel}]", "-map", "[aout]",
-            "-t", f"{acc:.2f}", "-c:v", "libx264", "-preset", "fast", "-crf", "21",
+    cmd += ["-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "[aout]",
+            "-t", f"{total:.2f}", "-c:v", "libx264", "-preset", "fast", "-crf", "21",
             "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", str(final)]
     subprocess.run(cmd, check=True)
-    return final
+    return final, [it for it, _, _ in ready]
 
 
 # ----------------------------------------------------------------- FACEBOOK
@@ -531,8 +632,8 @@ def main():
         log(f"   [{c['category']}] {c['headline']}")
     if len(chosen) < MIN_NEWS:
         sys.exit("Chhaniyeko news kam bhayo, video banena.")
-    video = build_video(chosen)
-    log(f"[main] video tayar: {video} ({duration(video):.0f}s)")
+    video, chosen = build_video(chosen)
+    log(f"[main] video tayar: {video} ({duration(video):.0f}s), {len(chosen)} news")
     if DRY_RUN:
         log("[main] DRY_RUN - Facebook ma post gareko chhaina")
         return
