@@ -58,8 +58,9 @@ TTS_MODELS = [m for m in [os.getenv("TTS_MODEL"), "gemini-3.8-flash-tts",
                           "gemini-3.8-flash-lite-tts"] if m]
 TTS_VOICE = os.getenv("TTS_VOICE", "Kore")  # Kore/Orus/Alnilam = firm, Charon = informative
 TTS_STYLE = os.getenv("TTS_STYLE", "professional Nepali television news anchor, clear, confident "
-                                   "and authoritative, speaking at a brisk, energetic broadcast pace")
-VOICE_SPEED = float(os.getenv("VOICE_SPEED", "1.12"))  # voice lai yeti guna tez banaune (1.0 = normal)
+                                   "and authoritative, speaking at a calm, unhurried, measured pace with natural short pauses "
+                                   "between sentences")
+VOICE_SPEED = float(os.getenv("VOICE_SPEED", "0.95"))  # 1.0 = normal, 0.95 = ali haulo, 1.1 = tez
 PUBLISH_HOURS = (7, 14, 19)  # din ko 3 patak: bihan 7, diuso 2, beluki 7 (Nepal time)
 W, H, FPS = 1280, 720, 30
 NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
@@ -275,10 +276,12 @@ def _find_transition():
 TR_FILE = _find_transition()
 # tapaiko transition.mp4 bhaye tyo; nabhaye code le banaeko news-style chevron transition
 USE_FILE = TR_FILE.exists() and os.getenv("BUILTIN_TRANSITION") != "1"
-TR_CUT = 0.6 if USE_FILE else 0.56  # yo bela screen pura dhakinchha (yehi bela clip badalinchha)
+TR_SLOW = float(os.getenv("TRANSITION_SLOW", "1.3"))  # 1.0 = asal speed, 1.3 = 30% haulo
+TR_BASE_CUT = 0.6 if USE_FILE else 0.56
+TR_CUT = TR_BASE_CUT * TR_SLOW  # yo bela screen pura dhakinchha (yehi bela clip badalinchha)
 TR_KEY = "0x00D903"      # transition file ko green rang
 BT_DIR = WORK / "builtin_tr"
-BT_FRAMES = 36           # 1.2 second
+BT_FRAMES = int(round(1.2 * TR_SLOW * FPS))  # built-in transition ko lambai
 
 
 def _eio(p):
@@ -303,7 +306,7 @@ def make_builtin_transition():
         return pts
 
     for k in range(BT_FRAMES):
-        t = k / FPS
+        t = k / FPS / TR_SLOW  # haulo banaune
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         for i, col in enumerate(colors):
@@ -463,24 +466,88 @@ def duration(path):
     return float(r.stdout.strip())
 
 
-def whoosh_peak():
-    """whoosh.mp3 ko sabai bhanda tez awaj kati second ma chha - tyo transition ko 'hit' sanga milaunchha."""
+TS_PATH = WORK / "transition_sound.wav"
+TS_VOL = float(os.getenv("TRANSITION_SOUND_VOL", "1.0"))
+
+
+def sound_peak(path):
+    """Sound file ko sabai bhanda tez awaj kati second ma chha."""
     import array
     import wave
-    wav = WORK / "whoosh_an.wav"
-    try:
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(WHOOSH), "-ac", "1",
-                        "-ar", "8000", str(wav)], check=True)
-        with wave.open(str(wav)) as w:
-            fr = w.getframerate()
-            data = array.array("h", w.readframes(w.getnframes()))
-        win = int(fr * 0.02)
-        env = [sum(abs(x) for x in data[i:i + win]) for i in range(0, len(data) - win, win)]
-        sm = [sum(env[max(0, i - 2):i + 3]) / len(env[max(0, i - 2):i + 3]) for i in range(len(env))]
-        return min(1.2, sm.index(max(sm)) * 0.02)
-    except Exception as ex:
-        log(f"[whoosh] peak napna sakiyena ({ex}), 0.3s maanchhu")
-        return 0.3
+    wav = WORK / "ts_an.wav"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(path), "-ac", "1",
+                    "-ar", "8000", str(wav)], check=True)
+    with wave.open(str(wav)) as w:
+        fr = w.getframerate()
+        data = array.array("h", w.readframes(w.getnframes()))
+    win = int(fr * 0.02)
+    env = [sum(abs(x) for x in data[i:i + win]) for i in range(0, len(data) - win, win)]
+    sm = [sum(env[max(0, i - 2):i + 3]) / len(env[max(0, i - 2):i + 3]) for i in range(len(env))]
+    return min(1.5, sm.index(max(sm)) * 0.02)
+
+
+def make_transition_sound(out):
+    """News-style transition sound: swoosh (badhdai) -> gahiro IMPACT (screen pura dhakda) -> sting -> swish.
+    Impact transition ko TR_CUT second ma parchha."""
+    pre = TR_CUT
+    post = 0.9
+    ms = int(pre * 1000)
+    k2 = (1900 - 220) / (2 * pre)
+    ins = [
+        f"aevalsrc='(random(0)*2-1)*0.55*pow(t/{pre:.3f},2.4)':s=44100:d={pre:.3f}",                 # 0 riser (hawa)
+        f"aevalsrc='0.17*sin(2*PI*(220*t+{k2:.3f}*t*t))*pow(t/{pre:.3f},1.6)':s=44100:d={pre:.3f}",   # 1 riser (tone)
+        "aevalsrc='0.95*sin(2*PI*(55+45*exp(-t*16))*t)*exp(-t*4.2)':s=44100:d=1.0",                  # 2 boom
+        "aevalsrc='(random(0)*2-1)*0.8*exp(-t*38)':s=44100:d=0.25",                                  # 3 click
+        "aevalsrc='0.14*(sin(2*PI*1046.5*t)+0.6*sin(2*PI*1568*t)+0.3*sin(2*PI*2093*t))*exp(-t*6.5)':s=44100:d=0.9",  # 4 sting
+        f"aevalsrc='(random(0)*2-1)*0.5*exp(-t*3.0)*(1-exp(-t*45))':s=44100:d={post}",              # 5 swish
+    ]
+    fc = (
+        "[0]highpass=f=1800,lowpass=f=9000[r0];[1]anull[r1];"
+        f"[2]lowpass=f=240,adelay={ms}:all=1[b];"
+        f"[3]highpass=f=600,lowpass=f=7000,adelay={ms}:all=1[c];"
+        f"[4]adelay={ms}:all=1[st];"
+        f"[5]highpass=f=1400,lowpass=f=9000,volume=0.7,adelay={ms}:all=1[sw];"
+        "[r0][r1][b][c][st][sw]amix=inputs=6:normalize=0:duration=longest,"
+        "alimiter=limit=0.85:level=0,pan=stereo|c0=c0|c1=c0[o]"
+    )
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for i in ins:
+        cmd += ["-f", "lavfi", "-i", i]
+    cmd += ["-filter_complex", fc, "-map", "[o]", "-ar", "44100", str(out)]
+    subprocess.run(cmd, check=True)
+
+
+def prepare_transition_sound():
+    """Transition sound tayar garne (impact/peak transition ko cut ma parne).
+    Priority: repo ko transition_sound.* > whoosh.mp3 > built-in news sound.
+    Repo ko sound lai transition video ko lambai ma fit garincha (suru-antim ko chuppi katera)."""
+    custom = next(iter(sorted(ROOT.glob("transition_sound.*"))), None)
+    if custom is None and WHOOSH.exists() and os.getenv("BUILTIN_SOUND") != "1":
+        custom = WHOOSH
+    if custom is None:
+        make_transition_sound(TS_PATH)
+        log("[sound] built-in news-style transition sound banyo")
+        return TS_PATH
+
+    tr_len = duration(TR_FILE) * TR_SLOW if USE_FILE else BT_FRAMES / FPS
+    trimmed, fitted = WORK / "ts_trim.wav", WORK / "ts_fit.wav"
+    sil = "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.02"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(custom), "-af",
+                    f"{sil},areverse,{sil},areverse,asetpts=PTS-STARTPTS", "-ac", "2", "-ar", "44100",
+                    str(trimmed)], check=True)
+    d0 = duration(trimmed)
+    tempo = min(2.0, max(0.5, d0 / tr_len))  # sound lai transition ko lambai ma fit garne
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(trimmed), "-af",
+                    f"atempo={tempo:.4f}", str(fitted)], check=True)
+    tp = sound_peak(fitted)
+    pre = TR_CUT
+    af = (f"adelay={int((pre - tp) * 1000)}:all=1" if tp <= pre
+          else f"atrim=start={tp - pre:.3f},asetpts=PTS-STARTPTS")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(fitted), "-af",
+                    f"{af},atrim=0:{tr_len + 0.3:.3f}", "-ac", "2", "-ar", "44100", str(TS_PATH)], check=True)
+    log(f"[sound] {custom.name}: {d0:.2f}s -> transition ({tr_len:.2f}s) ma fit, peak {tp:.2f}s, "
+        f"cut ({pre:.2f}s) sanga milaiyo")
+    return TS_PATH
 
 
 def _clean_for_tts(text):
@@ -600,7 +667,8 @@ def build_video(items):
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
     for c in clips:
         cmd += ["-i", str(c)]
-    cmd += ["-i", str(WHOOSH)]
+    ts_path = prepare_transition_sound()
+    cmd += ["-i", str(ts_path)]
     nxt = n + 1
     has_tr = True  # transition hamesha hunchha (file ya built-in)
     if USE_FILE:
@@ -612,8 +680,10 @@ def build_video(items):
         make_builtin_transition()
         tr_src = ["-framerate", str(FPS), "-i", str(BT_DIR / "t%03d.png")]
         tr_prep = "format=rgba"
+    tr_mul = TR_SLOW if USE_FILE else 1.0  # file bhaye haulo banaune; built-in pahilai haulo
     tr_idx, intro_idx = [], None
-    cmd += ["-ss", f"{TR_CUT}"] + tr_src  # suru ko transition: pura dhakiyeko bela dekhi
+    intro_ss = TR_BASE_CUT if USE_FILE else TR_CUT  # file: asal samay; built-in: pahilai haulo bhaisakeko
+    cmd += ["-ss", f"{intro_ss}"] + tr_src  # suru ko transition: pura dhakiyeko bela dekhi
     intro_idx = nxt
     nxt += 1
     for _ in range(n - 1):
@@ -634,37 +704,33 @@ def build_video(items):
 
     vprev = "vc"
     if has_tr:  # pahilo news ma pani transition: chevron haru khulera news dekhinchha
-        fc.append(f"[{intro_idx}:v]{tr_prep},setpts=PTS-STARTPTS[tin]")
+        fc.append(f"[{intro_idx}:v]{tr_prep},setpts=(PTS-STARTPTS)*{tr_mul}[tin]")
         fc.append(f"[{vprev}][tin]overlay=eof_action=pass:format=auto[vin]")
         vprev = "vin"
     for j, cut in enumerate(cuts):
         st = cut - TR_CUT
-        fc.append(f"[{tr_idx[j]}:v]{tr_prep},setpts=PTS-STARTPTS+{st:.3f}/TB[t{j}]")
+        fc.append(f"[{tr_idx[j]}:v]{tr_prep},setpts=(PTS-STARTPTS)*{tr_mul}+{st:.3f}/TB[t{j}]")
         fc.append(f"[{vprev}][t{j}]overlay=eof_action=pass:format=auto[vo{j}]")
         vprev = f"vo{j}"
     fc.append(f"[{vprev}]format=yuv420p[vout]")
 
-    # whoosh: uski sabai bhanda tez awaj (peak) transition ko cut (pura dhakiyeko bela) mai parchha
-    tp = whoosh_peak()
-    log(f"[whoosh] peak {tp:.2f}s ma, transition ko cut sanga milaiyo")
+    # transition sound: IMPACT transition ko cut (pura dhakiyeko bela) mai parchha
     fc.append(f"[{n}:a]asplit={n}" + "".join(f"[w{k}]" for k in range(n)))
     mix_in = ["[ac]"]
     all_cuts = [0.0] + cuts  # 0.0 = pahilo news ko suru ko transition
     for k, cut in enumerate(all_cuts):
-        st = cut - tp
+        st = cut - TR_CUT
         skip, delay = max(0.0, -st), max(0.0, st)
-        length = tp + 0.9
         ms = int(delay * 1000)
         src = f"w{n - 1}" if k == 0 else f"w{k - 1}"
-        fc.append(f"[{src}]atrim={skip:.3f}:{skip + length:.3f},asetpts=PTS-STARTPTS,"
-                  f"afade=t=out:st={max(0.0, length - skip - 0.25):.3f}:d=0.25,volume=0.7,"
-                  f"adelay={ms}|{ms}[ww{k}]")
+        fc.append(f"[{src}]atrim=start={skip:.3f},asetpts=PTS-STARTPTS,"
+                  f"adelay={ms}:all=1,volume={TS_VOL}[ww{k}]")
         mix_in.append(f"[ww{k}]")
     if has_music:
         fc.append(f"[{music_idx}:a]volume=0.10[bgm]")
         mix_in.append("[bgm]")
     fc.append("".join(mix_in) + f"amix=inputs={len(mix_in)}:duration=first:normalize=0,"
-              "alimiter=limit=0.95[aout]")
+              "alimiter=limit=0.95:level=0[aout]")
 
     final = ROOT / "news_video.mp4"
     cmd += ["-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "[aout]",
