@@ -1,0 +1,64 @@
+name: Nepal News Video
+
+on:
+  schedule:
+    # Video 6:30 NPT ma banna suru -> 7:00 NPT ma Facebook ma publish hunchha
+    - cron: "45 0 * * *"    # 06:30 NPT (bihan)
+    - cron: "45 12 * * *"   # 18:30 NPT (belukaa)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "1 = video banaune, Facebook ma post nagarne (test)"
+        default: "0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: news-video
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: System packages (ffmpeg + Nepali text rendering)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libraqm0 libfribidi0 fonts-noto-core
+
+      - run: pip install -r requirements.txt
+
+      - name: Make and publish video
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: python main.py
+
+      - name: Save posted history
+        if: ${{ github.event.inputs.dry_run != '1' }}
+        run: |
+          git config user.name "bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add posted.json
+          git commit -m "update posted history" || echo "nothing to commit"
+          git push
+
+      - name: Keep video (debug)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: news_video
+          path: news_video.mp4
+          retention-days: 2
+          if-no-files-found: ignore
