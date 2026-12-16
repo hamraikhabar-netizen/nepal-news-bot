@@ -2,9 +2,10 @@ name: Nepal News Video
 
 on:
   schedule:
-    # Video 6:30 NPT ma banna suru -> 7:00 NPT ma Facebook ma publish hunchha
-    - cron: "45 0 * * *"    # 06:30 NPT (bihan)
-    - cron: "45 12 * * *"   # 18:30 NPT (belukaa)
+    # Video 30 min aghi banna suru -> 7:00 / 14:00 / 19:00 NPT ma Facebook ma publish hunchha
+    - cron: "45 0 * * *"    # 06:30 NPT -> 07:00 NPT (bihan)
+    - cron: "45 7 * * *"    # 13:30 NPT -> 14:00 NPT (diuso)
+    - cron: "45 12 * * *"   # 18:30 NPT -> 19:00 NPT (belukaa)
   workflow_dispatch:
     inputs:
       dry_run:
