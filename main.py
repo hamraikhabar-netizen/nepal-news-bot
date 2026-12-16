@@ -209,7 +209,7 @@ def select(items):
 
 # ----------------------------------------------------------------- IMAGES
 def compose_bg(img, out):
-    TW, TH = 1920, 1080
+    TW, TH = 2560, 1440
     if img.width / img.height >= 1.45:
         bg = ImageOps.fit(img, (TW, TH), Image.LANCZOS)
     else:  # portrait/square photo: blurred background + sharp photo bich ma
@@ -247,21 +247,24 @@ def load_font(size):
 
 
 # --- lower-third (purano video jastai: sano bar, wipe-in, text fade, chamak)
-BAR_H, CH_W, BAR_X = 50, 52, 48
-REG_Y, REG_H = 596, 110  # bar ko region (y=596 dekhi 110px)
-BAR_Y = 24               # region bhitra bar ko y
-ANIM_START = 0.5         # clip suru bhayepachhi bar aaune samay (transition sakiyepachhi)
-TRANS_T = 0.6            # transition ko lambai (second)
-TRANS = ["fade", "smoothleft", "wipeleft", "circleopen", "dissolve",
-         "slideleft", "zoomin", "smoothright", "fade"]
+BAR_H, CH_W = 72, 76     # lower third ko height / chevron box ko width
+REG_Y, REG_H = 575, 135  # lower third ko region (y=575 dekhi 135px)
+BAR_Y = 28               # region bhitra bar ko y  (bar ~ y 603-675)
+LINE_H = 5               # bar tala ko pahelo rekha
+ANIM_START = 0.5         # transition sakiyepachhi lower third aaune samay
+EXIT_T = 0.45            # lower third band hune samay
+TRANS_T = 0.7            # transition ko lambai (second)
+# Sabai transition BAYA (left) bata aauchha
+TRANS = ["slideright", "smoothright", "wiperight", "slideright", "circleopen",
+         "smoothright", "wiperight", "fade", "slideright"]
 
 
 def make_base(out):
     """Static layer: tala gradient + logo."""
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
-    for y in range(470, H):
-        d.line([(0, y), (W, y)], fill=(0, 0, 0, int(150 * (y - 470) / (H - 470))))
+    for y in range(440, H):
+        d.line([(0, y), (W, y)], fill=(0, 0, 0, int(160 * (y - 440) / (H - 440))))
     if LOGO.exists():
         logo = Image.open(LOGO).convert("RGBA")
         s_ = 100 / logo.height
@@ -273,10 +276,10 @@ def make_base(out):
 def build_bar(headline):
     """Text ko lambai anusar bar ko width auto-fit hunchha."""
     tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-    max_tw = 1000
-    size = 32
+    max_tw = W - 2 * 70 - CH_W - 24 - 34
+    size = 44
     font = load_font(size)
-    while size > 24 and tmp.textlength(headline, font=font) > max_tw:
+    while size > 30 and tmp.textlength(headline, font=font) > max_tw:
         size -= 2
         font = load_font(size)
     words = headline.split()
@@ -284,45 +287,56 @@ def build_bar(headline):
         words.pop()
         headline = " ".join(words)
     tw = int(tmp.textlength(headline, font=font))
-    bw = CH_W + 24 + tw + 30
+    bw = CH_W + 26 + tw + 34
     bar = Image.new("RGBA", (bw, BAR_H), (0, 0, 0, 0))
     d = ImageDraw.Draw(bar)
     d.rectangle([CH_W, 0, bw, BAR_H], fill=(200, 16, 46, 255))
     d.rectangle([0, 0, CH_W, BAR_H], fill=(255, 255, 255, 255))
     for k, col in enumerate([(255, 193, 7), (255, 143, 0), (200, 16, 46)]):
-        x = 9 + k * 13
-        d.line([(x, 14), (x + 11, BAR_H // 2), (x, BAR_H - 14)], fill=col, width=6, joint="curve")
+        x = 13 + k * 18
+        d.line([(x, 21), (x + 15, BAR_H // 2), (x, BAR_H - 21)], fill=col, width=8, joint="curve")
     txt = Image.new("RGBA", (bw, BAR_H), (0, 0, 0, 0))
-    ImageDraw.Draw(txt).text((CH_W + 24, BAR_H // 2), headline, font=font,
+    ImageDraw.Draw(txt).text((CH_W + 26, BAR_H // 2), headline, font=font,
                              fill=(255, 255, 255, 255), anchor="lm")
     return bar, txt
 
 
 def _ease(x):
+    x = min(1, max(0, x))
     return 1 - (1 - x) ** 3
 
 
-def bar_frame(bar, txt, t, gloss=None):
-    """t = animation suru bhayeko second. gloss = 0..1 chamak ko position."""
+def bar_frame(bar, txt, t, out=0.0, gloss=None):
+    """Bar BICH ma rahanchha. t = aaune animation (second), out = 0..1 jaane animation."""
+    bw = bar.width
+    bx = (W - bw) // 2
     reg = Image.new("RGBA", (W, REG_H), (0, 0, 0, 0))
-    w = int(bar.width * _ease(min(1, max(0, t / 0.45))))  # left -> right wipe
+    k = _ease(t / 0.5) * (1 - _ease(out))          # bar bichbata duita tarf phailinchha / simtinchha
+    w = int(bw * k)
     if w > 0:
-        reg.alpha_composite(bar.crop((0, 0, w, BAR_H)), (BAR_X, BAR_Y))
-    ta = min(1, max(0, (t - 0.35) / 0.35))  # text fade + halka slide
+        off = (bw - w) // 2
+        reg.alpha_composite(bar.crop((off, 0, off + w, BAR_H)), (bx + off, BAR_Y))
+    kl = _ease((t - 0.25) / 0.5) * (1 - _ease(out))  # tala ko pahelo rekha, bar pachhi phailinchha
+    wl = int(bw * kl)
+    if wl > 0:
+        ImageDraw.Draw(reg).rectangle(
+            [bx + (bw - wl) // 2, BAR_Y + BAR_H, bx + (bw + wl) // 2, BAR_Y + BAR_H + LINE_H],
+            fill=(255, 193, 7, 255))
+    ta = _ease((t - 0.35) / 0.4) * (1 - min(1, out * 2.5))  # text tala bata mathi uthera fade-in
     if ta > 0:
         tl = txt.copy()
         tl.putalpha(tl.getchannel("A").point(lambda v: int(v * ta)))
-        clip = Image.new("RGBA", bar.size, (0, 0, 0, 0))
-        clip.paste(tl, (-int((1 - _ease(ta)) * 20), 0), tl)
-        reg.alpha_composite(clip, (BAR_X, BAR_Y))
+        layer = Image.new("RGBA", bar.size, (0, 0, 0, 0))
+        layer.paste(tl, (0, int((1 - _ease((t - 0.35) / 0.4)) * 18)), tl)
+        reg.alpha_composite(layer, (bx, BAR_Y))
     if gloss is not None:  # bar mathi chamak (sheen) guzarne
-        x = int(-60 + (bar.width + 120) * gloss)
+        x = int(-70 + (bw + 140) * gloss)
         m = Image.new("L", bar.size, 0)
-        ImageDraw.Draw(m).polygon([(x, 0), (x + 38, 0), (x + 16, BAR_H), (x - 22, BAR_H)], fill=80)
+        ImageDraw.Draw(m).polygon([(x, 0), (x + 46, 0), (x + 20, BAR_H), (x - 26, BAR_H)], fill=85)
         m = ImageChops.multiply(m, bar.getchannel("A"))
         gl = Image.new("RGBA", bar.size, (255, 255, 255, 0))
         gl.putalpha(m)
-        reg.alpha_composite(gl, (BAR_X, BAR_Y))
+        reg.alpha_composite(gl, (bx, BAR_Y))
     return reg
 
 
@@ -331,6 +345,7 @@ def write_bar_sequence(headline, dur, outdir):
     outdir.mkdir(parents=True)
     bar, txt = build_bar(headline)
     cache = {}
+    exit_start = dur - TRANS_T - 0.55  # voice sakiyepachhi bar band hunchha
 
     def get(key, fn):
         if key not in cache:
@@ -340,15 +355,19 @@ def write_bar_sequence(headline, dur, outdir):
         return cache[key]
 
     for k in range(int(dur * FPS) + 2):
-        t = k / FPS - ANIM_START
+        ta = k / FPS
+        t = ta - ANIM_START
         if t < 0:
             src = get("blank", lambda: Image.new("RGBA", (W, REG_H), (0, 0, 0, 0)))
+        elif ta >= exit_start:
+            o = (ta - exit_start) / EXIT_T
+            src = get(f"o{k}", lambda o=o: bar_frame(bar, txt, 9, out=min(1, o)))
         elif t < 0.9:
             src = get(f"i{k}", lambda t=t: bar_frame(bar, txt, t))
         else:
             ph = (t - 0.9 - 1.2) % 2.8  # har 2.8s ma ek patak chamak
             if 0 <= ph < 0.5:
-                src = get(f"g{int(ph * FPS)}", lambda ph=ph: bar_frame(bar, txt, 9, ph / 0.5))
+                src = get(f"g{int(ph * FPS)}", lambda ph=ph: bar_frame(bar, txt, 9, gloss=ph / 0.5))
             else:
                 src = get("s", lambda: bar_frame(bar, txt, 9))
         shutil.copyfile(src, outdir / f"f{k:04d}.png")
@@ -388,8 +407,13 @@ def render_clip(idx, item):
     # voice transition sakiyepachhi (0.7s) suru hunchha; tala TRANS_T = aarko transition ko lagi
     dur = max(duration(voice) + 0.7 + 0.5 + TRANS_T, 6.5)
     write_bar_sequence(item["headline"], dur, seq)
+    nfr = int(dur * FPS)
+    if idx % 2 == 0:   # zoom IN, photo baya bata daya tira slide
+        zexpr = "min(1+0.00045*on,1.16)"
+    else:              # zoom OUT, photo baya bata daya tira slide
+        zexpr = "max(1.16-0.00045*on,1.0)"
     fc = (
-        "[0:v]zoompan=z='min(1+0.0004*on,1.13)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        f"[0:v]zoompan=z='{zexpr}':x='(iw-iw/zoom)*min(on/{nfr},1)':y='(ih-ih/zoom)/2'"
         f":d=1:s={W}x{H}:fps={FPS}[z];"
         "[z][1:v]overlay=0:0[a1];"
         f"[a1][2:v]overlay=0:{REG_Y},format=yuv420p[v];"
