@@ -45,7 +45,9 @@ TOTAL = 10
 MIN_NEWS = int(os.getenv("MIN_NEWS", "6"))  # yo bhanda kam news bhayo bhane video banaudaina
 
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+# Model band bhayo bhane (404) agali ko try garchha. GEMINI_MODEL env le pahile try hunchha.
+GEMINI_MODELS = [m for m in [os.getenv("GEMINI_MODEL"), "gemini-3.7-flash", "gemini-3.6-flash",
+                             "gemini-3.5-flash", "gemini-3.5-flash-lite"] if m]
 FB_PAGE_ID = os.environ["FB_PAGE_ID"]
 FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"]
 DRY_RUN = os.getenv("DRY_RUN") == "1"  # 1 bhane Facebook ma post nagari video matra banaucha
@@ -137,19 +139,28 @@ def enrich(item):
 
 # ----------------------------------------------------------------- GEMINI
 def gemini_json(prompt):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     body = {"contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
+            "generationConfig": {"responseMimeType": "application/json"}}
     last = None
-    for i in range(4):
-        try:
-            r = requests.post(url, params={"key": GEMINI_KEY}, json=body, timeout=180)
-            r.raise_for_status()
-            txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            return json.loads(txt)
-        except Exception as ex:
-            last = ex
-            time.sleep(5 * (i + 1))
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for i in range(3):
+            try:
+                r = requests.post(url, params={"key": GEMINI_KEY}, json=body, timeout=180)
+                if r.status_code == 404:
+                    last = f"{model}: 404 (model chhaina)"
+                    log(f"[gemini] {last}")
+                    break  # arko model try garne
+                r.raise_for_status()
+                parts = r.json()["candidates"][0]["content"]["parts"]
+                txt = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                txt = re.sub(r"^```(?:json)?|```$", "", txt.strip()).strip()
+                log(f"[gemini] {model} use bhayo")
+                return json.loads(txt)
+            except Exception as ex:
+                last = f"{model}: {ex}"
+                log(f"[gemini] {last}")
+                time.sleep(5 * (i + 1))
     raise RuntimeError(f"Gemini failed: {last}")
 
 
