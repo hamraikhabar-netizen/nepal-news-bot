@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -21,7 +22,7 @@ from urllib.parse import urljoin
 import feedparser
 import requests
 from bs4 import BeautifulSoup
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, features
 
 # ----------------------------------------------------------------- CONFIG
 ROOT = Path(__file__).parent
@@ -172,7 +173,7 @@ For EVERY item return an object with:
 - category: one of "politics" (Nepal national politics/government), "accident" (accidents, disasters, crime, deaths in Nepal),
   "international" (world news), "sports", or "other"
 - importance: integer 1-10 (10 = most important for Nepali viewers). If two items report the SAME event, give the weaker one importance 0.
-- headline: Nepali, max 9 words, punchy TV-style lower-third headline, no quotes, no trailing full stop
+- headline: Nepali, MAX 6 words (under 38 characters), very short, simple and instantly understandable TV lower-third headline. Say clearly WHO/WHAT happened (e.g. "प्रधानमन्त्री ओलीले गरे ... घोषणा"), no vague wording, no quotes, no trailing full stop
 - narration: Nepali, 2 short sentences (25-35 words) for a news anchor to read aloud. Use ONLY facts in the item. Do not invent anything.
 Return a JSON array only.
 
@@ -245,34 +246,112 @@ def load_font(size):
         return ImageFont.truetype(FONT_PATH, size)
 
 
-def make_overlay(headline, out):
+# --- lower-third (purano video jastai: sano bar, wipe-in, text fade, chamak)
+BAR_H, CH_W, BAR_X = 50, 52, 48
+REG_Y, REG_H = 596, 110  # bar ko region (y=596 dekhi 110px)
+BAR_Y = 24               # region bhitra bar ko y
+ANIM_START = 0.5         # clip suru bhayepachhi bar aaune samay (transition sakiyepachhi)
+TRANS_T = 0.6            # transition ko lambai (second)
+TRANS = ["fade", "smoothleft", "wipeleft", "circleopen", "dissolve",
+         "slideleft", "zoomin", "smoothright", "fade"]
+
+
+def make_base(out):
+    """Static layer: tala gradient + logo."""
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
-    for y in range(430, H):  # tala kalo gradient
-        d.line([(0, y), (W, y)], fill=(0, 0, 0, int(175 * (y - 430) / (H - 430))))
-    bx, by, bw, bh = 50, 626, 1180, 66
-    d.rectangle([bx + 62, by, bx + bw, by + bh], fill=(200, 16, 46, 255))
-    d.rectangle([bx, by, bx + 62, by + bh], fill=(255, 255, 255, 255))
-    for k, col in enumerate([(255, 193, 7), (255, 143, 0), (200, 16, 46)]):
-        x = bx + 10 + k * 15
-        d.line([(x, by + 17), (x + 13, by + bh // 2), (x, by + bh - 17)], fill=col, width=7, joint="curve")
-    max_w = bw - 62 - 40
-    size = 40
+    for y in range(470, H):
+        d.line([(0, y), (W, y)], fill=(0, 0, 0, int(150 * (y - 470) / (H - 470))))
+    if LOGO.exists():
+        logo = Image.open(LOGO).convert("RGBA")
+        s_ = 100 / logo.height
+        logo = logo.resize((int(logo.width * s_), 100), Image.LANCZOS)
+        ov.alpha_composite(logo, (W - logo.width - 30, 22))
+    ov.save(out)
+
+
+def build_bar(headline):
+    """Text ko lambai anusar bar ko width auto-fit hunchha."""
+    tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    max_tw = 1000
+    size = 32
     font = load_font(size)
-    while size > 24 and d.textlength(headline, font=font) > max_w:
+    while size > 24 and tmp.textlength(headline, font=font) > max_tw:
         size -= 2
         font = load_font(size)
     words = headline.split()
-    while d.textlength(headline, font=font) > max_w and len(words) > 3:
+    while tmp.textlength(headline, font=font) > max_tw and len(words) > 3:
         words.pop()
         headline = " ".join(words)
-    d.text((bx + 62 + 20, by + bh // 2), headline, font=font, fill=(255, 255, 255, 255), anchor="lm")
-    if LOGO.exists():
-        logo = Image.open(LOGO).convert("RGBA")
-        s = 100 / logo.height
-        logo = logo.resize((int(logo.width * s), 100), Image.LANCZOS)
-        ov.alpha_composite(logo, (W - logo.width - 30, 22))
-    ov.save(out)
+    tw = int(tmp.textlength(headline, font=font))
+    bw = CH_W + 24 + tw + 30
+    bar = Image.new("RGBA", (bw, BAR_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(bar)
+    d.rectangle([CH_W, 0, bw, BAR_H], fill=(200, 16, 46, 255))
+    d.rectangle([0, 0, CH_W, BAR_H], fill=(255, 255, 255, 255))
+    for k, col in enumerate([(255, 193, 7), (255, 143, 0), (200, 16, 46)]):
+        x = 9 + k * 13
+        d.line([(x, 14), (x + 11, BAR_H // 2), (x, BAR_H - 14)], fill=col, width=6, joint="curve")
+    txt = Image.new("RGBA", (bw, BAR_H), (0, 0, 0, 0))
+    ImageDraw.Draw(txt).text((CH_W + 24, BAR_H // 2), headline, font=font,
+                             fill=(255, 255, 255, 255), anchor="lm")
+    return bar, txt
+
+
+def _ease(x):
+    return 1 - (1 - x) ** 3
+
+
+def bar_frame(bar, txt, t, gloss=None):
+    """t = animation suru bhayeko second. gloss = 0..1 chamak ko position."""
+    reg = Image.new("RGBA", (W, REG_H), (0, 0, 0, 0))
+    w = int(bar.width * _ease(min(1, max(0, t / 0.45))))  # left -> right wipe
+    if w > 0:
+        reg.alpha_composite(bar.crop((0, 0, w, BAR_H)), (BAR_X, BAR_Y))
+    ta = min(1, max(0, (t - 0.35) / 0.35))  # text fade + halka slide
+    if ta > 0:
+        tl = txt.copy()
+        tl.putalpha(tl.getchannel("A").point(lambda v: int(v * ta)))
+        clip = Image.new("RGBA", bar.size, (0, 0, 0, 0))
+        clip.paste(tl, (-int((1 - _ease(ta)) * 20), 0), tl)
+        reg.alpha_composite(clip, (BAR_X, BAR_Y))
+    if gloss is not None:  # bar mathi chamak (sheen) guzarne
+        x = int(-60 + (bar.width + 120) * gloss)
+        m = Image.new("L", bar.size, 0)
+        ImageDraw.Draw(m).polygon([(x, 0), (x + 38, 0), (x + 16, BAR_H), (x - 22, BAR_H)], fill=80)
+        m = ImageChops.multiply(m, bar.getchannel("A"))
+        gl = Image.new("RGBA", bar.size, (255, 255, 255, 0))
+        gl.putalpha(m)
+        reg.alpha_composite(gl, (BAR_X, BAR_Y))
+    return reg
+
+
+def write_bar_sequence(headline, dur, outdir):
+    shutil.rmtree(outdir, ignore_errors=True)
+    outdir.mkdir(parents=True)
+    bar, txt = build_bar(headline)
+    cache = {}
+
+    def get(key, fn):
+        if key not in cache:
+            p = outdir / f"u_{key}.png"
+            fn().save(p)
+            cache[key] = p
+        return cache[key]
+
+    for k in range(int(dur * FPS) + 2):
+        t = k / FPS - ANIM_START
+        if t < 0:
+            src = get("blank", lambda: Image.new("RGBA", (W, REG_H), (0, 0, 0, 0)))
+        elif t < 0.9:
+            src = get(f"i{k}", lambda t=t: bar_frame(bar, txt, t))
+        else:
+            ph = (t - 0.9 - 1.2) % 2.8  # har 2.8s ma ek patak chamak
+            if 0 <= ph < 0.5:
+                src = get(f"g{int(ph * FPS)}", lambda ph=ph: bar_frame(bar, txt, 9, ph / 0.5))
+            else:
+                src = get("s", lambda: bar_frame(bar, txt, 9))
+        shutil.copyfile(src, outdir / f"f{k:04d}.png")
 
 
 # ----------------------------------------------------------------- AUDIO
@@ -300,51 +379,83 @@ def duration(path):
 
 # ----------------------------------------------------------------- VIDEO
 def render_clip(idx, item):
-    bg, ov, voice, clip = (WORK / f"bg{idx}.jpg", WORK / f"ov{idx}.png",
-                           WORK / f"vo{idx}.mp3", WORK / f"clip{idx}.mp4")
+    bg, base, voice, clip = (WORK / f"bg{idx}.jpg", WORK / f"base{idx}.png",
+                             WORK / f"vo{idx}.mp3", WORK / f"clip{idx}.mp4")
+    seq = WORK / f"seq{idx}"
     compose_bg(item["image"], bg)
-    make_overlay(item["headline"], ov)
+    make_base(base)
     tts(item["narration"], voice)
-    dur = max(duration(voice) + 0.9, 6.0)
+    # voice transition sakiyepachhi (0.7s) suru hunchha; tala TRANS_T = aarko transition ko lagi
+    dur = max(duration(voice) + 0.7 + 0.5 + TRANS_T, 6.5)
+    write_bar_sequence(item["headline"], dur, seq)
     fc = (
         "[0:v]zoompan=z='min(1+0.0004*on,1.13)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
         f":d=1:s={W}x{H}:fps={FPS}[z];"
-        "[z][1:v]overlay=0:0,format=yuv420p[v];"
-        "[2:a]adelay=400|400[vo];"
-        "[3:a]atrim=0:1.5,volume=0.55[wh];"
-        f"[vo][wh]amix=inputs=2:duration=longest:normalize=0,aresample=44100,atrim=0:{dur:.2f}[a]"
+        "[z][1:v]overlay=0:0[a1];"
+        f"[a1][2:v]overlay=0:{REG_Y},format=yuv420p[v];"
+        f"[3:a]adelay=700|700,apad=whole_dur={dur:.2f},aresample=44100,atrim=0:{dur:.2f}[a]"
     )
     subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error",
          "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.2f}", "-i", str(bg),
-         "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.2f}", "-i", str(ov),
-         "-i", str(voice), "-i", str(WHOOSH),
+         "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.2f}", "-i", str(base),
+         "-framerate", str(FPS), "-i", str(seq / "f%04d.png"),
+         "-i", str(voice),
          "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{dur:.2f}",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-r", str(FPS),
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-r", str(FPS),
          "-c:a", "aac", "-ar", "44100", "-ac", "2", str(clip)],
         check=True)
-    return clip
+    return clip, dur
 
 
 def build_video(items):
-    clips = [render_clip(i, it) for i, it in enumerate(items)]
-    lst = WORK / "list.txt"
-    lst.write_text("".join(f"file '{c.resolve()}'\n" for c in clips))
-    joined = WORK / "joined.mp4"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-                    "-i", str(lst), "-c", "copy", str(joined)], check=True)
+    rendered = [render_clip(i, it) for i, it in enumerate(items)]
+    clips = [c for c, _ in rendered]
+    durs = [d for _, d in rendered]
+    n, T = len(clips), TRANS_T
+
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for c in clips:
+        cmd += ["-i", str(c)]
+    cmd += ["-i", str(WHOOSH)]                      # index n
+    has_music = MUSIC.exists()
+    if has_music:
+        cmd += ["-stream_loop", "-1", "-i", str(MUSIC)]  # index n+1
+
+    fc, offs, acc, prev = [], [], durs[0], "0:v"
+    for i in range(1, n):  # video: har clip bich ma xfade transition
+        off = acc - T
+        offs.append(off)
+        fc.append(f"[{prev}][{i}:v]xfade=transition={TRANS[(i - 1) % len(TRANS)]}"
+                  f":duration={T}:offset={off:.3f}[v{i}]")
+        prev = f"v{i}"
+        acc += durs[i] - T
+    vlabel = prev
+
+    aprev = "0:a"  # audio: acrossfade
+    for i in range(1, n):
+        fc.append(f"[{aprev}][{i}:a]acrossfade=d={T}[ac{i}]")
+        aprev = f"ac{i}"
+
+    # whoosh: har transition ko suruma
+    fc.append(f"[{n}:a]asplit={n - 1}" + "".join(f"[w{k}]" for k in range(n - 1)))
+    mix_in = [f"[{aprev}]"]
+    for k in range(n - 1):
+        ms = int(max(0, offs[k] - 0.05) * 1000)
+        fc.append(f"[w{k}]atrim=0:1.4,volume=0.55,adelay={ms}|{ms}[ww{k}]")
+        mix_in.append(f"[ww{k}]")
+    if has_music:
+        fc.append(f"[{n + 1}:a]volume=0.10[bgm]")
+        mix_in.append("[bgm]")
+    fc.append("".join(mix_in) + f"amix=inputs={len(mix_in)}:duration=first:normalize=0,"
+              f"alimiter=limit=0.95[aout]")
+
     final = ROOT / "news_video.mp4"
-    if MUSIC.exists():
-        subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(joined),
-             "-stream_loop", "-1", "-i", str(MUSIC),
-             "-filter_complex",
-             "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
-             "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
-             "-movflags", "+faststart", "-shortest", str(final)], check=True)
-    else:
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(joined),
-                        "-c", "copy", "-movflags", "+faststart", str(final)], check=True)
+    cmd += ["-filter_complex", ";".join(fc), "-map", f"[{vlabel}]", "-map", "[aout]",
+            "-t", f"{acc:.2f}", "-c:v", "libx264", "-preset", "fast", "-crf", "21",
+            "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", str(final)]
+    subprocess.run(cmd, check=True)
     return final
 
 
