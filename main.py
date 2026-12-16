@@ -57,8 +57,10 @@ DRY_RUN = os.getenv("DRY_RUN") == "1"  # 1 bhane Facebook ma post nagari video m
 TTS_MODELS = [m for m in [os.getenv("TTS_MODEL"), "gemini-3.8-flash-tts",
                           "gemini-3.8-flash-lite-tts"] if m]
 TTS_VOICE = os.getenv("TTS_VOICE", "Kore")  # Kore/Orus/Alnilam = firm, Charon = informative
-TTS_STYLE = os.getenv("TTS_STYLE", "professional Nepali television news anchor, clear, steady, "
-                                   "authoritative and neutral, at a natural broadcast pace")
+TTS_STYLE = os.getenv("TTS_STYLE", "professional Nepali television news anchor, clear, confident "
+                                   "and authoritative, speaking at a brisk, energetic broadcast pace")
+VOICE_SPEED = float(os.getenv("VOICE_SPEED", "1.12"))  # voice lai yeti guna tez banaune (1.0 = normal)
+PUBLISH_HOURS = (7, 14, 19)  # din ko 3 patak: bihan 7, diuso 2, beluki 7 (Nepal time)
 W, H, FPS = 1280, 720, 30
 NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
 
@@ -461,6 +463,26 @@ def duration(path):
     return float(r.stdout.strip())
 
 
+def whoosh_peak():
+    """whoosh.mp3 ko sabai bhanda tez awaj kati second ma chha - tyo transition ko 'hit' sanga milaunchha."""
+    import array
+    import wave
+    wav = WORK / "whoosh_an.wav"
+    try:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(WHOOSH), "-ac", "1",
+                        "-ar", "8000", str(wav)], check=True)
+        with wave.open(str(wav)) as w:
+            fr = w.getframerate()
+            data = array.array("h", w.readframes(w.getnframes()))
+        win = int(fr * 0.02)
+        env = [sum(abs(x) for x in data[i:i + win]) for i in range(0, len(data) - win, win)]
+        sm = [sum(env[max(0, i - 2):i + 3]) / len(env[max(0, i - 2):i + 3]) for i in range(len(env))]
+        return min(1.2, sm.index(max(sm)) * 0.02)
+    except Exception as ex:
+        log(f"[whoosh] peak napna sakiyena ({ex}), 0.3s maanchhu")
+        return 0.3
+
+
 def _clean_for_tts(text):
     text = re.sub(r"<[^>]*>", " ", text)  # TTS le tag lai bolna sakchha, hataune
     return re.sub(r"\s+", " ", text).strip()
@@ -539,7 +561,7 @@ def render_clip(idx, item, voice, vdur, last):
         f":d=1:s={W}x{H}:fps={FPS}[z];"
         "[z][1:v]overlay=0:0[a1];"
         f"[a1][2:v]overlay=0:{REG_Y},format=yuv420p[v];"
-        "[3:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,"
+        f"[3:a]loudnorm=I=-16:TP=-1.5:LRA=11,atempo={VOICE_SPEED},aresample=44100,"
         f"adelay={ms}|{ms},apad=whole_dur={dur:.2f},atrim=0:{dur:.2f}[a]"
     )
     subprocess.run(
@@ -562,7 +584,7 @@ def build_video(items):
         voice = WORK / f"vo{len(ready)}.wav"
         try:
             tts(it["narration"], voice)
-            ready.append((it, voice, duration(voice)))
+            ready.append((it, voice, duration(voice) / VOICE_SPEED))
         except Exception as ex:
             log(f"[video] voice banena, news chhodiyo: {it['headline']} ({ex})")
     if len(ready) < MIN_NEWS:
@@ -622,14 +644,22 @@ def build_video(items):
         vprev = f"vo{j}"
     fc.append(f"[{vprev}]format=yuv420p[vout]")
 
+    # whoosh: uski sabai bhanda tez awaj (peak) transition ko cut (pura dhakiyeko bela) mai parchha
+    tp = whoosh_peak()
+    log(f"[whoosh] peak {tp:.2f}s ma, transition ko cut sanga milaiyo")
     fc.append(f"[{n}:a]asplit={n}" + "".join(f"[w{k}]" for k in range(n)))
     mix_in = ["[ac]"]
-    fc.append(f"[w{n - 1}]atrim={TR_CUT}:1.4,asetpts=PTS-STARTPTS,volume=0.5[wi]")  # suru ko whoosh
-    mix_in.append("[wi]")
-    for j, cut in enumerate(cuts):
-        ms = int(max(0, cut - TR_CUT) * 1000)
-        fc.append(f"[w{j}]atrim=0:1.4,volume=0.5,adelay={ms}|{ms}[ww{j}]")
-        mix_in.append(f"[ww{j}]")
+    all_cuts = [0.0] + cuts  # 0.0 = pahilo news ko suru ko transition
+    for k, cut in enumerate(all_cuts):
+        st = cut - tp
+        skip, delay = max(0.0, -st), max(0.0, st)
+        length = tp + 0.9
+        ms = int(delay * 1000)
+        src = f"w{n - 1}" if k == 0 else f"w{k - 1}"
+        fc.append(f"[{src}]atrim={skip:.3f}:{skip + length:.3f},asetpts=PTS-STARTPTS,"
+                  f"afade=t=out:st={max(0.0, length - skip - 0.25):.3f}:d=0.25,volume=0.7,"
+                  f"adelay={ms}|{ms}[ww{k}]")
+        mix_in.append(f"[ww{k}]")
     if has_music:
         fc.append(f"[{music_idx}:a]volume=0.10[bgm]")
         mix_in.append("[bgm]")
@@ -647,9 +677,9 @@ def build_video(items):
 
 # ----------------------------------------------------------------- FACEBOOK
 def next_slot():
-    """Aaghi ko 7:00 / 19:00 (Nepal time) - 60 min bhitra bhaye schedule garne."""
+    """Aaghi ko 7:00 / 14:00 / 19:00 (Nepal time) - 60 min bhitra bhaye schedule garne."""
     now = dt.datetime.now(NPT)
-    slots = [now.replace(hour=h, minute=0, second=0, microsecond=0) for h in (7, 19)]
+    slots = [now.replace(hour=h, minute=0, second=0, microsecond=0) for h in PUBLISH_HOURS]
     slots.append(slots[0] + dt.timedelta(days=1))
     target = next(s for s in slots if s > now)
     mins = (target - now).total_seconds() / 60
@@ -658,7 +688,7 @@ def next_slot():
 
 def publish(video, items):
     now = dt.datetime.now(NPT)
-    period = "बिहानको" if now.hour < 13 else "बेलुकाको"
+    period = "बिहानको" if now.hour < 12 else ("दिउँसोको" if now.hour < 17 else "बेलुकाको")
     title = f"{period} १० मुख्य समाचार"
     lines = [title, ""] + [f"{i+1}. {it['headline']}" for i, it in enumerate(items)]
     lines += ["", "#NepalNews #Nepal #SamacharNepal"]
