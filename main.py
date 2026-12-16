@@ -62,7 +62,13 @@ TTS_STYLE = os.getenv("TTS_STYLE", "professional Nepali television news anchor, 
                                    "between sentences")
 VOICE_SPEED = float(os.getenv("VOICE_SPEED", "0.95"))  # 1.0 = normal, 0.95 = ali haulo, 1.1 = tez
 PUBLISH_HOURS = (7, 14, 19)  # din ko 3 patak: bihan 7, diuso 2, beluki 7 (Nepal time)
-W, H, FPS = 1280, 720, 30
+VIDEO_H = int(os.getenv("VIDEO_HEIGHT", "1080"))  # Facebook ko lagi 1080p (1920x1080)
+W, H, FPS = VIDEO_H * 16 // 9, VIDEO_H, 30
+K = H / 720.0  # sabai design (720p ma banaeko) lai yo anusar thulo banaune
+
+
+def P(v):
+    return int(round(v * K))
 NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -217,11 +223,11 @@ def select(items):
 
 # ----------------------------------------------------------------- IMAGES
 def compose_bg(img, out):
-    TW, TH = 2560, 1440
+    TW, TH = int(W * 1.5), int(H * 1.5)
     if img.width / img.height >= 1.45:
         bg = ImageOps.fit(img, (TW, TH), Image.LANCZOS)
     else:  # portrait/square photo: blurred background + sharp photo bich ma
-        bg = ImageOps.fit(img, (TW, TH), Image.LANCZOS).filter(ImageFilter.GaussianBlur(35))
+        bg = ImageOps.fit(img, (TW, TH), Image.LANCZOS).filter(ImageFilter.GaussianBlur(P(35)))
         bg = Image.eval(bg, lambda v: int(v * 0.6))
         s = min(TW / img.width, TH / img.height)
         fg = img.resize((int(img.width * s), int(img.height * s)), Image.LANCZOS)
@@ -255,10 +261,10 @@ def load_font(size):
 
 
 # --- lower-third (purano video jastai: sano bar, wipe-in, text fade, chamak)
-BAR_H, CH_W = 72, 76     # lower third ko height / chevron box ko width
-REG_Y, REG_H = 575, 135  # lower third ko region (y=575 dekhi 135px)
-BAR_Y = 28               # region bhitra bar ko y  (bar ~ y 603-675)
-LINE_H = 5               # bar tala ko pahelo rekha
+BAR_H, CH_W = P(72), P(76)     # lower third ko height / chevron box ko width
+REG_Y, REG_H = P(575), P(135)  # lower third ko region (y=575 dekhi 135px)
+BAR_Y = P(28)               # region bhitra bar ko y  (bar ~ y 603-675)
+LINE_H = P(5)               # bar tala ko pahelo rekha
 VSTART = 0.8             # clip bhitra voice suru hune samay
 ANIM_START = 0.7         # lower third aaune samay (transition ko tail sakiyepachhi)
 EXIT_T = 0.35            # lower third band hune samay
@@ -325,23 +331,24 @@ def make_base(out):
     """Static layer: tala gradient + logo."""
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
-    for y in range(440, H):
-        d.line([(0, y), (W, y)], fill=(0, 0, 0, int(160 * (y - 440) / (H - 440))))
+    y0 = P(440)
+    for y in range(y0, H):
+        d.line([(0, y), (W, y)], fill=(0, 0, 0, int(160 * (y - y0) / (H - y0))))
     if LOGO.exists():
         logo = Image.open(LOGO).convert("RGBA")
-        s_ = 100 / logo.height
-        logo = logo.resize((int(logo.width * s_), 100), Image.LANCZOS)
-        ov.alpha_composite(logo, (W - logo.width - 30, 22))
+        s_ = P(100) / logo.height
+        logo = logo.resize((int(logo.width * s_), P(100)), Image.LANCZOS)
+        ov.alpha_composite(logo, (W - logo.width - P(30), P(22)))
     ov.save(out)
 
 
 def build_bar(headline):
     """Text ko lambai anusar bar ko width auto-fit hunchha (chevron alag draw hunchha)."""
     tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-    max_tw = W - 2 * 70 - CH_W - 24 - 34
-    size = 44
+    max_tw = W - 2 * P(70) - CH_W - P(24) - P(34)
+    size = P(44)
     font = load_font(size)
-    while size > 30 and tmp.textlength(headline, font=font) > max_tw:
+    while size > P(30) and tmp.textlength(headline, font=font) > max_tw:
         size -= 2
         font = load_font(size)
     words = headline.split()
@@ -349,13 +356,13 @@ def build_bar(headline):
         words.pop()
         headline = " ".join(words)
     tw = int(tmp.textlength(headline, font=font))
-    bw = CH_W + 26 + tw + 34
+    bw = CH_W + P(26) + tw + P(34)
     bar = Image.new("RGBA", (bw, BAR_H), (0, 0, 0, 0))
     d = ImageDraw.Draw(bar)
     d.rectangle([CH_W, 0, bw, BAR_H], fill=(200, 16, 46, 255))
     d.rectangle([0, 0, CH_W, BAR_H], fill=(255, 255, 255, 255))
     txt = Image.new("RGBA", (bw, BAR_H), (0, 0, 0, 0))
-    ImageDraw.Draw(txt).text((CH_W + 26, BAR_H // 2), headline, font=font,
+    ImageDraw.Draw(txt).text((CH_W + P(26), BAR_H // 2), headline, font=font,
                              fill=(255, 255, 255, 255), anchor="lm")
     return bar, txt
 
@@ -373,16 +380,16 @@ def chevron_layer(alpha_k, cph):
     """3 ota triangle (chevron) daya tira daudine animation. cph = 0..1 chakra ko position."""
     lay = Image.new("RGBA", (CH_W, BAR_H), (0, 0, 0, 0))
     d = ImageDraw.Draw(lay)
-    sp = 24
+    sp = P(24)
     for i in range(-1, 5):
-        x = -8 + i * sp + cph * sp
-        cx = x + 8
-        edge = min(cx / 12.0, (CH_W - cx) / 12.0, 1.0)  # kinara ma haraudai/aaudai
+        x = -P(8) + i * sp + cph * sp
+        cx = x + P(8)
+        edge = min(cx / P(12), (CH_W - cx) / P(12), 1.0)  # kinara ma haraudai/aaudai
         if edge <= 0:
             continue
         col = _mix((255, 193, 7), (200, 16, 46), min(1, max(0, cx / CH_W)))  # peloo -> rato
         a = int(255 * edge * alpha_k)
-        d.line([(x, 21), (x + 15, BAR_H // 2), (x, BAR_H - 21)], fill=col + (a,), width=8, joint="curve")
+        d.line([(x, P(21)), (x + P(15), BAR_H // 2), (x, BAR_H - P(21))], fill=col + (a,), width=P(8), joint="curve")
     return lay
 
 
@@ -411,12 +418,12 @@ def bar_frame(bar, txt, t, out=0.0, gloss=None, cph=0.0):
         tl = txt.copy()
         tl.putalpha(tl.getchannel("A").point(lambda v: int(v * ta)))
         layer = Image.new("RGBA", bar.size, (0, 0, 0, 0))
-        layer.paste(tl, (0, int((1 - _ease((t - 0.35) / 0.4)) * 18)), tl)
+        layer.paste(tl, (0, int((1 - _ease((t - 0.35) / 0.4)) * P(18))), tl)
         reg.alpha_composite(layer, (bx, BAR_Y))
     if gloss is not None:  # bar mathi chamak (sheen)
-        x = int(-70 + (bw + 140) * gloss)
+        x = int(-P(70) + (bw + P(140)) * gloss)
         m = Image.new("L", bar.size, 0)
-        ImageDraw.Draw(m).polygon([(x, 0), (x + 46, 0), (x + 20, BAR_H), (x - 26, BAR_H)], fill=85)
+        ImageDraw.Draw(m).polygon([(x, 0), (x + P(46), 0), (x + P(20), BAR_H), (x - P(26), BAR_H)], fill=85)
         m = ImageChops.multiply(m, bar.getchannel("A"))
         gl = Image.new("RGBA", bar.size, (255, 255, 255, 0))
         gl.putalpha(m)
@@ -518,35 +525,23 @@ def make_transition_sound(out):
 
 
 def prepare_transition_sound():
-    """Transition sound tayar garne (impact/peak transition ko cut ma parne).
-    Priority: repo ko transition_sound.* > whoosh.mp3 > built-in news sound.
-    Repo ko sound lai transition video ko lambai ma fit garincha (suru-antim ko chuppi katera)."""
+    """Transition ko awaj: tapaiko whoosh.mp3 ekdam JASTAI (speed/awaj nabadli, kehi extra nathapi).
+    Matra whoosh ko sabai bhanda tez awaj (peak) transition ko cut (screen pura dhakeko bela) ma parne gari
+    suru ko samay milaincha. Priority: repo ko transition_sound.* > whoosh.mp3 > built-in (file kei nabhaye matra)."""
     custom = next(iter(sorted(ROOT.glob("transition_sound.*"))), None)
     if custom is None and WHOOSH.exists() and os.getenv("BUILTIN_SOUND") != "1":
         custom = WHOOSH
     if custom is None:
         make_transition_sound(TS_PATH)
-        log("[sound] built-in news-style transition sound banyo")
+        log("[sound] whoosh file chhaina - built-in sound banyo")
         return TS_PATH
-
-    tr_len = duration(TR_FILE) * TR_SLOW if USE_FILE else BT_FRAMES / FPS
-    trimmed, fitted = WORK / "ts_trim.wav", WORK / "ts_fit.wav"
-    sil = "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.02"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(custom), "-af",
-                    f"{sil},areverse,{sil},areverse,asetpts=PTS-STARTPTS", "-ac", "2", "-ar", "44100",
-                    str(trimmed)], check=True)
-    d0 = duration(trimmed)
-    tempo = min(2.0, max(0.5, d0 / tr_len))  # sound lai transition ko lambai ma fit garne
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(trimmed), "-af",
-                    f"atempo={tempo:.4f}", str(fitted)], check=True)
-    tp = sound_peak(fitted)
+    tp = sound_peak(custom)
     pre = TR_CUT
     af = (f"adelay={int((pre - tp) * 1000)}:all=1" if tp <= pre
           else f"atrim=start={tp - pre:.3f},asetpts=PTS-STARTPTS")
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(fitted), "-af",
-                    f"{af},atrim=0:{tr_len + 0.3:.3f}", "-ac", "2", "-ar", "44100", str(TS_PATH)], check=True)
-    log(f"[sound] {custom.name}: {d0:.2f}s -> transition ({tr_len:.2f}s) ma fit, peak {tp:.2f}s, "
-        f"cut ({pre:.2f}s) sanga milaiyo")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(custom), "-af", af,
+                    "-ac", "2", "-ar", "44100", str(TS_PATH)], check=True)
+    log(f"[sound] {custom.name} jastai prayog; peak {tp:.2f}s ma, transition ko cut ({pre:.2f}s) ma milaiyo")
     return TS_PATH
 
 
@@ -674,7 +669,9 @@ def build_video(items):
     if USE_FILE:
         log(f"[transition] file prayog: {TR_FILE.name}")
         tr_src = ["-i", str(TR_FILE)]
-        tr_prep = f"colorkey=color={TR_KEY}:similarity=0.28:blend=0.06,format=yuva420p"
+        tr_prep = (f"colorkey=color={TR_KEY}:similarity=0.32:blend=0.10,format=rgba,"
+                   "despill=type=green:mix=1.0:expand=0.5,"
+                   f"scale={W}:{H}:flags=bicubic,format=yuva420p")
     else:
         log("[transition] transition.mp4 chhaina - built-in chevron transition prayog")
         make_builtin_transition()
@@ -734,8 +731,8 @@ def build_video(items):
 
     final = ROOT / "news_video.mp4"
     cmd += ["-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "[aout]",
-            "-t", f"{total:.2f}", "-c:v", "libx264", "-preset", "fast", "-crf", "21",
-            "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "192k",
+            "-t", f"{total:.2f}", "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+            "-profile:v", "high", "-maxrate", "14M", "-bufsize", "28M", "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", str(final)]
     subprocess.run(cmd, check=True)
     return final, [it for it, _, _ in ready]
