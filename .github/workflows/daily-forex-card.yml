@@ -25,7 +25,7 @@ jobs:
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
           TEMPLATE_FILE: forex_template.png
           WAIT_UNTIL_8: "1"
-        run: python forex_bot.py
+        run: python forex_bot.py ${{ github.event_name == 'workflow_dispatch' && '--force' || '' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
