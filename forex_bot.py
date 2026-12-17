@@ -208,9 +208,11 @@ def main():
 
     st = json.loads(STATE.read_text()) if STATE.exists() else {}
     if not a.dry_run and not a.force and st.get("last_posted") == now.date().isoformat():
-        print("already posted today"); return
+        print("SKIPPED: already posted today (" + st.get("last_posted", "") + "). Delete forex_state.json or run manually."); return
 
+    print("NPT now:", now.isoformat())
     rates, rdate = fetch_rates(now.date())
+    print("rates fetched:", len(rates), "currencies, date", rdate)
     img = OUT / "forex_card.png"
     build_card(rates, now, img)
     print("card saved", img)
