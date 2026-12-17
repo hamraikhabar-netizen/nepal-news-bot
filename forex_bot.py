@@ -121,14 +121,16 @@ L_COLS = (134, 343, 349, 447, 454, 550)
 R_COLS = (698, 890, 896, 992, 999, 1104)
 
 def _cell_color(img, box):
-    import numpy as np
-    a = np.asarray(img.crop(box).convert("RGB")).reshape(-1, 3)
-    light = a[a.sum(axis=1) > 600]
-    return tuple(int(v) for v in (np.median(light, axis=0) if len(light) else (240, 242, 246)))
+    px = list(img.crop(box).convert("RGB").getdata())
+    light = [p for p in px if sum(p) > 600] or [(240, 242, 246)]
+    med = lambda k: sorted(p[k] for p in light)[len(light) // 2]
+    return (med(0), med(1), med(2))
 
 def build_card(rates, now, path):
     assert features.check("raqm"), "Pillow needs libraqm for Devanagari (apt install libraqm0 libfribidi0)"
     tpl = Image.open(ROOT / TEMPLATE_FILE).convert("RGB")
+    if tpl.size != (1122, 1402):                       # any size of the same 4:5 design works
+        tpl = tpl.resize((1122, 1402), Image.LANCZOS)
     tw0, th0 = tpl.size
     card = tpl.resize((tw0 * SC, th0 * SC), Image.LANCZOS)
     d = ImageDraw.Draw(card)
