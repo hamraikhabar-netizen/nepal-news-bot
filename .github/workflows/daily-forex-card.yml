@@ -2,7 +2,7 @@ name: Daily forex card (8 AM Nepal)
 
 on:
   schedule:
-    - cron: "0 2 * * *"
+    - cron: "0 2 * * *"   # 02:00 UTC = 07:45 Nepal; script waits until 08:00 NPT
   workflow_dispatch:
 
 permissions:
@@ -23,14 +23,14 @@ jobs:
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
-          LOGO_FILE: Logo.png.png
+          TEMPLATE_FILE: forex_template.png
           WAIT_UNTIL_8: "1"
         run: python forex_bot.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: forex-card
-          path: out/forex_card.png
+          path: out/forex_card.jpg
       - name: Save state
         run: |
           git config user.name "github-actions[bot]"
