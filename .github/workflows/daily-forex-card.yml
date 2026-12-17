@@ -1,0 +1,39 @@
+name: Daily forex card (8 AM Nepal)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: sudo apt-get update && sudo apt-get install -y libraqm0 libfribidi0 libharfbuzz0b
+      - run: pip install requests Pillow nepali-datetime
+      - name: Build and post
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+          LOGO_FILE: Logo.png.png
+          WAIT_UNTIL_8: "1"
+        run: python forex_bot.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: forex-card
+          path: out/forex_card.png
+      - name: Save state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add forex_state.json || true
+          git diff --cached --quiet || (git commit -m "forex posted" && git push)
