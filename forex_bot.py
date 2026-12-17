@@ -108,38 +108,41 @@ def vgrad(w, h, top, bottom):
     return g.resize((w, h))
 
 # ---------------------------------------------------------------- card
+TEMPLATE_FILE = os.getenv("TEMPLATE_FILE", "assets/forex_template.png")  # 1122x1402 design
+SC = 2                                                                    # output = 2244x2804 (HD)
+NAVY = (14, 24, 72)
+# currency order (rows 1-11 left table, 12-22 right table) - same as the template
+ORDER = ["USD","EUR","GBP","CHF","AUD","CAD","SGD","JPY","CNY","SAR","QAR",
+         "THB","AED","MYR","KRW","SEK","DKK","HKD","KWD","BHD","OMR","INR"]
+L_ROWS = [round(612.5 + 42.5 * i) for i in range(12)]
+R_ROWS = [612, 655, 698, 740, 800, 842, 884, 927, 969, 1010, 1050, 1090]
+# (name_x0, name_x1, buy_x0, buy_x1, sell_x0, sell_x1) in template pixels
+L_COLS = (134, 343, 349, 447, 454, 550)
+R_COLS = (698, 890, 896, 992, 999, 1104)
+
+def _cell_color(img, box):
+    import numpy as np
+    a = np.asarray(img.crop(box).convert("RGB")).reshape(-1, 3)
+    light = a[a.sum(axis=1) > 600]
+    return tuple(int(v) for v in (np.median(light, axis=0) if len(light) else (240, 242, 246)))
+
 def build_card(rates, now, path):
     assert features.check("raqm"), "Pillow needs libraqm for Devanagari (apt install libraqm0 libfribidi0)"
-    W, H = 1080, 1350
-    NAVY, RED, YEL = (8, 24, 70), (205, 20, 40), (255, 214, 0)
-    card = vgrad(W, H, (10, 40, 110), (4, 12, 45))
+    tpl = Image.open(ROOT / TEMPLATE_FILE).convert("RGB")
+    tw0, th0 = tpl.size
+    card = tpl.resize((tw0 * SC, th0 * SC), Image.LANCZOS)
     d = ImageDraw.Draw(card)
+    S = lambda v: int(round(v * SC))
 
-    # top banner (optional photo)
-    if Path(ROOT / BG_FILE).exists():
-        bg = Image.open(ROOT / BG_FILE).convert("RGB")
-        r = max(W / bg.width, 300 / bg.height)
-        bg = bg.resize((int(bg.width * r), int(bg.height * r)), Image.LANCZOS)
-        bg = bg.crop(((bg.width - W) // 2, 0, (bg.width - W) // 2 + W, 300))
-        fade = vgrad(W, 300, (255, 255, 255), (0, 0, 0)).convert("L")   # photo fades into navy
-        card.paste(bg, (0, 0), fade); d = ImageDraw.Draw(card)
-    else:
-        for i, s in enumerate("$€£¥"):
-            cx = 560 + i * 120
-            d.ellipse((cx - 48, 120 - 48, cx + 48, 120 + 48), outline=(90, 200, 255), width=5)
-            d.text((cx, 118), s, font=F(60, True), fill=(120, 215, 255), anchor="mm")
-
-    # logo
-    lp = ROOT / LOGO_FILE
-    if lp.exists():
-        lg = Image.open(lp).convert("RGBA")
-        box = lg.getbbox()
-        if box: lg = lg.crop(box)
-        lw = 400; lh = int(lg.height * lw / lg.width)
-        lg = lg.resize((lw, lh), Image.LANCZOS)
-        card.paste(lg, (30, 28), lg)
-
-    # date pill
+    # ---- date / time inside the red pill (clean the old text, keep calendar icon)
+    x0, x1, y0, y1 = 394, 782, 262, 304
+    px = card.load()
+    for y in range(S(y0), S(y1)):
+        l = [px[S(390) + i, y] for i in range(-2, 3)]; r = [px[S(785) + i, y] for i in range(-2, 3)]
+        lc = tuple(sum(c[k] for c in l) // 5 for k in range(3)); rc = tuple(sum(c[k] for c in r) // 5 for k in range(3))
+        for x in range(S(x0), S(x1)):
+            t = (x - S(x0)) / (S(x1) - S(x0))
+            px[x, y] = tuple(int(lc[k] + (rc[k] - lc[k]) * t) for k in range(3))
     try:
         import nepali_datetime
         bs = nepali_datetime.date.today()
@@ -147,70 +150,38 @@ def build_card(rates, now, path):
         date_txt = f"{nd(bs.year)} {months[bs.month-1]} {nd(bs.day)} गते"
     except Exception:
         date_txt = nd(now.strftime("%Y-%m-%d"))
-    hour12 = now.hour % 12 or 12
-    time_txt = f"समय: {nd(hour12)}:{nd(now.strftime('%M'))} बजे"
-    pill = f"{date_txt}   |   {time_txt}"
-    f = F(34, True); tw = d.textlength(pill, font=f)
-    px0, px1 = W / 2 - tw / 2 - 40, W / 2 + tw / 2 + 40
-    d.polygon([(px0 + 20, 262), (px1 - 20, 262), (px1, 306), (px0, 306)], fill=RED)
-    d.text((W / 2, 284), pill, font=f, fill="white", anchor="mm")
+    time_txt = f"समय: {nd(now.hour % 12 or 12)}:{nd(now.strftime('%M'))} बजे"
+    pill = f"{date_txt}  |  {time_txt}"
+    f = fit(d, pill, 36 * SC, S(x1 - x0), True)
+    d.text((S((x0 + x1) / 2), S(283)), pill, font=f, fill="white", anchor="mm")
 
-    # title block
-    d.rounded_rectangle((40, 318, W - 40, 470), 22, fill=(6, 20, 62), outline=(60, 110, 230), width=3)
-    d.text((W / 2, 354), "आजका लागि विदेशी मुद्राको", font=F(46, True), fill="white", anchor="mm")
-    d.text((W / 2, 428), "विनिमयदर निर्धारण", font=fit(d, "विनिमयदर निर्धारण", 90, W - 120), fill=YEL, anchor="mm")
-    d.rounded_rectangle((40, 482, W - 40, 532), 25, fill=(235, 242, 255))
-    s = "नेपाल राष्ट्र बैंकले आजका लागि विदेशी मुद्राको विनिमयदर निर्धारण गरेको छ ।"
-    d.text((W / 2, 508), s, font=fit(d, s, 30, W - 110), fill=NAVY, anchor="mm")
-
-    # tables
-    order = [c for c in CUR if c in rates]
-    half = (len(order) + 1) // 2
-    cols = [56, 236, 110, 110]
-    def table(x0, items, start_no, y0=548):
-        tw_ = sum(cols); hh, rh = 46, 42
-        d.rectangle((x0, y0, x0 + tw_, y0 + hh), fill=RED)
-        xs = [x0]
-        for c in cols: xs.append(xs[-1] + c)
-        for i, h in enumerate(["क्र.स.", "मुद्रा", "खरिददर", "बिक्रीदर"]):
-            d.text(((xs[i] + xs[i+1]) / 2, y0 + hh / 2), h, font=F(24, True), fill="white", anchor="mm")
-        for n, iso in enumerate(items):
-            y = y0 + hh + n * rh
-            d.rectangle((x0, y, x0 + tw_, y + rh), fill=(255, 255, 255) if n % 2 == 0 else (232, 240, 252))
-            d.line((x0, y + rh, x0 + tw_, y + rh), fill=(170, 185, 215), width=1)
-            name, cc = CUR[iso]; r = rates[iso]
-            unit = r["unit"]
-            label = name + (f" ({nd(unit)})" if unit != 1 else "")
-            d.text(((xs[0] + xs[1]) / 2, y + rh / 2), nd(start_no + n) + ".", font=F(25, True), fill=NAVY, anchor="mm")
-            fl = flag(cc)
-            if fl: card.paste(fl, (xs[1] + 6, y + (rh - 27) // 2))
-            else: d.rectangle((xs[1] + 6, y + 8, xs[1] + 46, y + rh - 8), fill=(150, 160, 190))
-            fn = fit(d, label, 25, cols[1] - 56)
-            d.text((xs[1] + 52, y + rh / 2), label, font=fn, fill=NAVY, anchor="lm")
-            for k, key in ((2, "buy"), (3, "sell")):
-                d.text(((xs[k] + xs[k+1]) / 2, y + rh / 2), nd(f"{r[key]:.2f}"), font=F(26, True), fill=NAVY, anchor="mm")
-        d.rectangle((x0, y0, x0 + tw_, y0 + hh + len(items) * rh), outline=(150, 165, 200), width=2)
-    table(20, order[:half], 1)
-    table(W - 20 - sum(cols), order[half:], half + 1)
-
-    # notes
-    d.polygon([(0, 1062), (W, 1062), (W, 1150), (0, 1150)], fill=(10, 30, 90))
-    d.polygon([(0, 1062), (160, 1062), (120, 1150), (0, 1150)], fill=RED)
-    n1 = "राष्ट्र बैंकका अनुसार, यो विनिमयदरलाई आवश्यकतानुसार जुनसुकै समयमा पनि संशोधन गर्न सकिने छ ।"
-    d.text((W / 2 + 70, 1106), n1, font=fit(d, n1, 28, 790), fill="white", anchor="mm")
-    d.rounded_rectangle((40, 1166, W - 40, 1236), 30, fill=YEL)
-    d.ellipse((58, 1180, 100, 1222), fill=RED); d.text((79, 1201), "i", font=F(30, True), fill="white", anchor="mm")
-    n2a = "वाणिज्य बैंकले तोक्ने विनिमयदर भने फरक हुनसक्ने र अद्यावधिक विनिमयदर"
-    n2b = "केन्द्रीय बैंकको वेबसाइटमा उपलब्ध हुने छ ।"
-    d.text((W / 2 + 36, 1190), n2a, font=fit(d, n2a, 25, 880), fill=NAVY, anchor="mm")
-    d.text((W / 2 + 36, 1220), n2b, font=F(25, True), fill=NAVY, anchor="mm")
-
-    # footer
-    d.rectangle((0, 1258, W, H), fill=(6, 18, 58))
-    d.polygon([(0, 1258), (470, 1258), (430, H), (0, H)], fill=RED)
-    d.text((30, 1304), "सधै खबर, सत्य खबर", font=F(52, True), fill="white", anchor="lm")
-    d.text((W - 40, 1304), "hamrochitwan", font=F(30, True), fill=(150, 190, 255), anchor="rm")
+    # ---- tables: repaint name + number cells, keep flags / serials / grid from the template
+    def rows(table_rows, cols, items):
+        nx0, nx1, bx0, bx1, sx0, sx1 = cols
+        for i, iso in enumerate(items):
+            top, bot = table_rows[i], table_rows[i + 1]
+            ya, yb = top + 3, bot - 3
+            cy = (top + bot) / 2
+            r = rates.get(iso)
+            name = CUR[iso][0]
+            unit = r["unit"] if r else 1
+            for (xa, xb) in ((nx0, nx1), (bx0, bx1), (sx0, sx1)):
+                box = (S(xa), S(ya), S(xb), S(yb))
+                d.rectangle(box, fill=_cell_color(card, box))
+            tall = (bot - top) > 50
+            if unit != 1 and tall:
+                d.text((S(nx0 + 11), S(cy - 12)), name, font=fit(d, name, 26 * SC, S(nx1 - nx0 - 10)), fill=NAVY, anchor="lm")
+                d.text((S(nx0 + 11), S(cy + 15)), f"({nd(unit)})", font=F(25 * SC, True), fill=NAVY, anchor="lm")
+            else:
+                label = name + (f" ({nd(unit)})" if unit != 1 else "")
+                d.text((S(nx0 + 11), S(cy)), label, font=fit(d, label, 26 * SC, S(nx1 - nx0 - 8)), fill=NAVY, anchor="lm")
+            for (xa, xb, key) in ((bx0, bx1, "buy"), (sx0, sx1, "sell")):
+                txt = nd("%.2f" % r[key]) if r else "-"
+                d.text((S((xa + xb) / 2), S(cy)), txt, font=fit(d, txt, 25 * SC, S(xb - xa - 8)), fill=NAVY, anchor="mm")
+    rows(L_ROWS, L_COLS, ORDER[:11])
+    rows(R_ROWS, R_COLS, ORDER[11:])
     card.save(path)
+    card.save(str(path).replace(".png", ".jpg"), quality=95, subsampling=0)
 
 # ---------------------------------------------------------------- facebook
 def post_facebook(img_path, caption):
@@ -253,7 +224,7 @@ def main():
     cap = ("💱 आजका लागि विदेशी मुद्राको विनिमयदर (नेपाल राष्ट्र बैंक)\n" + usd_line
            + "\n२२ वटा मुद्राको पूरा तालिका माथिको तस्बिरमा हेर्नुहोस्।\n"
            "✅ सधै खबर, सत्य खबर\n\n#हाम्रोचितवन #विनिमयदर #नेपालराष्ट्रबैंक #ExchangeRate")
-    post_facebook(img, cap)
+    post_facebook(str(img).replace(".png", ".jpg"), cap)
     st["last_posted"] = now.date().isoformat(); STATE.write_text(json.dumps(st))
 
 if __name__ == "__main__":
